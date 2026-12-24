@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Allow: /stock/
+Disallow: /admin
+Disallow: /dashboard
+
+Sitemap: https://alpha.mukisoft.tech/sitemap.xml

@@ -1,0 +1,1408 @@
+"""AlphaDesk FastAPI Production Backend (alpha.mukisoft.tech).
+
+Serves quantitative stock intelligence, live OHLCV series, 20 institutional
+technical indicators, Confluence Scores, XGBoost 5-day breakout probabilities,
+ML retrain triggers, and Paddle billing webhook processing.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import math
+import os
+import time
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+import joblib
+import numpy as np
+import pandas as pd
+import yfinance as yf
+from dotenv import load_dotenv
+from fastapi import FastAPI, Header, HTTPException, Query, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+from backend.ml.indicators import (
+    FEATURE_COLUMNS,
+    attach_market_regime_features,
+    build_benchmark_regime_frame,
+    build_executive_summary,
+    classify_signal,
+    compute_confluence_score,
+    compute_indicators,
+    extract_latest_indicators,
+)
+from backend.ml.universe import US_STOCK_UNIVERSE, get_sectors, get_stock_meta
+
+# Load environment variables from backend/.env (override empty/stale shell vars)
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env", override=True)
+
+APP_NAME = os.getenv("APP_NAME", "AlphaDesk")
+APP_DOMAIN = os.getenv("APP_DOMAIN", "alpha.mukisoft.tech")
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
+SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "").strip()
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
+PADDLE_WEBHOOK_SECRET = os.getenv("PADDLE_WEBHOOK_SECRET", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b"
+OWNER_SUPER_ADMIN_EMAIL = "mukituislamnishat@gmail.com"
+
+DEFAULT_ORIGINS = [
+    "http://localhost:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:5173",
+    "http://127.0.0.1:3000",
+    "https://alpha.mukisoft.tech",
+]
+_env_origins = os.getenv("ALLOWED_ORIGINS", "")
+ALLOWED_ORIGINS = sorted(
+    set(DEFAULT_ORIGINS + [o.strip() for o in _env_origins.split(",") if o.strip()])
+)
+
+MODEL_DIR = BASE_DIR / "ml" / "models"
+MODEL_PATH = MODEL_DIR / "alphadesk_xgb.pkl"
+FEATURES_PATH = MODEL_DIR / "features.json"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("alphadesk.api")
+
+# Lightweight process-level caches
+_MODEL_STATE: dict[str, Any] = {
+    "model": None,
+    "features": FEATURE_COLUMNS,
+    "metadata": None,
+}
+_STOCK_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CACHE_TTL_SECONDS = 300  # 5 minutes
+_AI_BRIEF_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_AI_BRIEF_TTL_SECONDS = 900  # 15 minutes
+_REGIME_CACHE: dict[str, Any] = {"fetched_at": 0.0, "frame": None}
+_REGIME_TTL_SECONDS = 1800  # 30 minutes
+
+
+def _get_regime_frame() -> pd.DataFrame | None:
+    """Fetch and cache SPY/QQQ macro regime bars for live v2.0 ensemble scoring."""
+    now = time.monotonic()
+    if _REGIME_CACHE["frame"] is not None and (now - _REGIME_CACHE["fetched_at"]) < _REGIME_TTL_SECONDS:
+        return _REGIME_CACHE["frame"]
+    try:
+        spy_raw = yf.Ticker("SPY").history(period="2y", interval="1d", auto_adjust=True)
+        qqq_raw = yf.Ticker("QQQ").history(period="2y", interval="1d", auto_adjust=True)
+        frame = build_benchmark_regime_frame(spy_raw, qqq_raw)
+        if not frame.empty:
+            _REGIME_CACHE["frame"] = frame
+            _REGIME_CACHE["fetched_at"] = now
+            return frame
+    except Exception as exc:
+        logger.warning("Could not refresh SPY/QQQ regime frame: %s", exc)
+    return _REGIME_CACHE["frame"]
+
+# Period mapping ensuring sufficient history for EMA200 / SMA200 warm-up
+_DISPLAY_BARS_BY_PERIOD: dict[str, int] = {
+    "1mo": 22,
+    "3mo": 65,
+    "6mo": 126,
+    "1y": 252,
+    "2y": 504,
+}
+
+
+def _load_ml_model() -> None:
+    """Load trained XGBoost artifact into memory if present on disk."""
+    if not MODEL_PATH.exists():
+        logger.warning(
+            "ML model artifact not found at %s. API will serve Confluence scores until trained.",
+            MODEL_PATH,
+        )
+        _MODEL_STATE["model"] = None
+        _MODEL_STATE["metadata"] = None
+        return
+
+    try:
+        model = joblib.load(MODEL_PATH)
+        metadata: dict[str, Any] | None = None
+        features = FEATURE_COLUMNS
+        if FEATURES_PATH.exists():
+            metadata = json.loads(FEATURES_PATH.read_text(encoding="utf-8"))
+            features = list(metadata.get("features") or FEATURE_COLUMNS)
+        _MODEL_STATE["model"] = model
+        _MODEL_STATE["features"] = features
+        _MODEL_STATE["metadata"] = metadata
+        logger.info("Loaded AlphaDesk ML model (%s).", MODEL_PATH.name)
+    except Exception as exc:
+        logger.exception("Failed to load ML model artifact: %s", exc)
+        _MODEL_STATE["model"] = None
+        _MODEL_STATE["metadata"] = None
+
+
+def _get_supabase_client(admin: bool = False) -> Any | None:
+    """Instantiate a Supabase client if credentials are configured."""
+    key = SUPABASE_SERVICE_ROLE_KEY if admin else (SUPABASE_SERVICE_ROLE_KEY or SUPABASE_ANON_KEY)
+    if not SUPABASE_URL or not key:
+        return None
+    try:
+        from supabase import create_client
+
+        return create_client(SUPABASE_URL, key)
+    except Exception as exc:
+        logger.warning("Could not initialize Supabase client: %s", exc)
+        return None
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    logger.info("Starting %s API (%s)...", APP_NAME, APP_DOMAIN)
+    _load_ml_model()
+    yield
+    logger.info("Shutting down %s API.", APP_NAME)
+
+
+app = FastAPI(
+    title=f"{APP_NAME} Quantitative Intelligence API",
+    description=(
+        f"Institutional-grade US equity analytics, technical confluence scoring, "
+        f"and XGBoost breakout intelligence powering {APP_DOMAIN}."
+    ),
+    version="1.0.0",
+    docs_url="/api/docs",
+    redoc_url="/api/redoc",
+    openapi_url="/api/openapi.json",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Request / Response Schemas
+# ---------------------------------------------------------------------------
+
+
+class RetrainRequest(BaseModel):
+    years: int = Field(default=5, ge=2, le=15, description="Years of daily OHLCV history")
+    horizon: int = Field(default=5, ge=1, le=20, description="Forward trading-day horizon")
+    target_pct: float = Field(default=0.03, gt=0.005, le=0.25, description="Breakout return threshold")
+    log_run: bool = Field(default=True, description="Persist run metrics to Supabase model_runs")
+
+
+class ToggleProRequest(BaseModel):
+    is_pro: bool
+    days: int | None = Field(default=None, ge=1, le=36500, description="Grant duration in days (null = lifetime if is_pro)")
+    pro_expires_at: str | None = Field(default=None, description="Explicit ISO expiry timestamp")
+    subscription_status: Literal["active", "trialing", "inactive", "canceled"] | None = None
+
+
+class UpdateRoleRequest(BaseModel):
+    role: Literal["user", "admin", "super_admin", "analyst"]
+
+
+class SuspendUserRequest(BaseModel):
+    is_suspended: bool
+
+
+class CouponCreateRequest(BaseModel):
+    code: str = Field(..., min_length=2, max_length=40)
+    discount_percent: int = Field(..., ge=1, le=100)
+    max_uses: int | None = Field(default=None, ge=1)
+    expires_at: str | None = None
+    is_active: bool = True
+
+
+class CouponUpdateRequest(BaseModel):
+    code: str | None = Field(default=None, min_length=2, max_length=40)
+    discount_percent: int | None = Field(default=None, ge=1, le=100)
+    max_uses: int | None = None
+    expires_at: str | None = None
+    is_active: bool | None = None
+
+
+class SettingUpsertRequest(BaseModel):
+    value: str = Field(..., max_length=2000)
+    description: str | None = Field(default=None, max_length=500)
+
+
+class QuotaConsumeRequest(BaseModel):
+    user_id: str = Field(..., min_length=10)
+
+
+class WatchlistToggleRequest(BaseModel):
+    user_id: str = Field(..., min_length=10)
+    ticker: str = Field(..., min_length=1, max_length=10)
+
+
+# ---------------------------------------------------------------------------
+# Helper Functions
+# ---------------------------------------------------------------------------
+
+
+def _normalize_ticker(raw: str) -> str:
+    ticker = raw.upper().strip().replace(".", "-")
+    if not ticker or len(ticker) > 10:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid ticker symbol.",
+        )
+    allowed_chars = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+    if not set(ticker).issubset(allowed_chars):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ticker contains unsupported characters.",
+        )
+    return ticker
+
+
+def _safe_num(val: Any, decimals: int = 4) -> float | None:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return round(num, decimals)
+
+
+def _predict_breakout_prob(ind_df: pd.DataFrame) -> float | None:
+    model = _MODEL_STATE.get("model")
+    if model is None:
+        return None
+    features = _MODEL_STATE.get("features") or FEATURE_COLUMNS
+    feat_row = ind_df.iloc[[-1]][features].replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    prob = float(model.predict_proba(feat_row)[0, 1])
+    return round(max(0.0, min(1.0, prob)), 4)
+
+
+def _build_live_stock_analysis(ticker: str, period: str = "1y") -> dict[str, Any]:
+    """Fetch live OHLCV history and produce full institutional stock analysis."""
+    display_bars = _DISPLAY_BARS_BY_PERIOD.get(period, 252)
+    fetch_period = "5y" if period == "2y" else "2y"
+
+    yf_ticker = yf.Ticker(ticker)
+    raw_df = yf_ticker.history(period=fetch_period, interval="1d", auto_adjust=True)
+    if raw_df is None or raw_df.empty or len(raw_df) < 30:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Market data unavailable for ticker '{ticker}'.",
+        )
+
+    ind_df = compute_indicators(raw_df)
+    regime_frame = _get_regime_frame()
+    if regime_frame is not None and not regime_frame.empty:
+        ind_df = attach_market_regime_features(ind_df, regime_frame)
+    latest = ind_df.iloc[-1]
+    prev = ind_df.iloc[-2] if len(ind_df) >= 2 else latest
+
+    current_price = _safe_num(latest["Close"], 4) or 0.0
+    prev_close = _safe_num(prev["Close"], 4) or current_price
+    change_amount = round(current_price - prev_close, 4)
+    change_percent = round((change_amount / prev_close) * 100.0, 4) if prev_close > 0 else 0.0
+    volume = int(round(float(latest["Volume"]))) if math.isfinite(float(latest["Volume"])) else 0
+
+    indicators = extract_latest_indicators(ind_df)
+    confluence_score, breakdown = compute_confluence_score(ind_df)
+    ml_bullish_prob = _predict_breakout_prob(ind_df)
+    signal_label = classify_signal(confluence_score, ml_bullish_prob)
+
+    meta = get_stock_meta(ticker)
+    company_name = meta["company_name"] if meta else ticker
+    sector = meta["sector"] if meta else "Unknown"
+    industry = meta["industry"] if meta else "Unknown"
+    market_cap: float | None = None
+
+    try:
+        fast_info = yf_ticker.fast_info
+        mcap = getattr(fast_info, "market_cap", None)
+        if mcap is not None and math.isfinite(float(mcap)) and float(mcap) > 0:
+            market_cap = round(float(mcap), 2)
+    except Exception:
+        pass
+
+    if not meta:
+        try:
+            info = yf_ticker.info or {}
+            company_name = info.get("longName") or info.get("shortName") or ticker
+            sector = info.get("sector") or sector
+            industry = info.get("industry") or industry
+            if market_cap is None and info.get("marketCap"):
+                market_cap = _safe_num(info.get("marketCap"), 2)
+        except Exception:
+            pass
+
+    executive_summary = build_executive_summary(
+        ticker=ticker,
+        company_name=company_name,
+        current_price=current_price,
+        change_percent=change_percent,
+        indicators=indicators,
+        confluence_score=confluence_score,
+        signal_label=signal_label,
+        ml_bullish_prob=ml_bullish_prob,
+    )
+
+    # Chart OHLCV series + key overlay indicators
+    chart_df = ind_df.tail(display_bars)
+    series: list[dict[str, Any]] = []
+    for idx, row in chart_df.iterrows():
+        date_str = pd.Timestamp(idx).strftime("%Y-%m-%d")
+        series.append(
+            {
+                "date": date_str,
+                "open": _safe_num(row["Open"], 4),
+                "high": _safe_num(row["High"], 4),
+                "low": _safe_num(row["Low"], 4),
+                "close": _safe_num(row["Close"], 4),
+                "volume": int(round(float(row["Volume"]))) if math.isfinite(float(row["Volume"])) else 0,
+                "ema_20": _safe_num(row.get("ema_20"), 4),
+                "ema_50": _safe_num(row.get("ema_50"), 4),
+                "sma_200": _safe_num(row.get("sma_200"), 4),
+                "bb_upper": _safe_num(row.get("bb_upper"), 4),
+                "bb_lower": _safe_num(row.get("bb_lower"), 4),
+                "rsi_14": _safe_num(row.get("rsi_14"), 2),
+                "macd": _safe_num(row.get("macd"), 4),
+                "macd_signal": _safe_num(row.get("macd_signal"), 4),
+            }
+        )
+
+    return {
+        "ticker": ticker,
+        "company_name": company_name,
+        "sector": sector,
+        "industry": industry,
+        "current_price": current_price,
+        "change": change_amount,
+        "change_percent": change_percent,
+        "volume": volume,
+        "market_cap": market_cap,
+        "confluence_score": confluence_score,
+        "confluence_breakdown": breakdown,
+        "ml_bullish_prob": ml_bullish_prob,
+        "signal_label": signal_label,
+        "pivot_point": indicators["pivot_point"],
+        "support_level": indicators["support_s1"],
+        "resistance_level": indicators["resistance_r1"],
+        "levels": {
+            "pivot_point": indicators["pivot_point"],
+            "support_s1": indicators["support_s1"],
+            "support_s2": indicators["support_s2"],
+            "resistance_r1": indicators["resistance_r1"],
+            "resistance_r2": indicators["resistance_r2"],
+        },
+        "indicators": indicators,
+        "executive_summary": executive_summary,
+        "model_loaded": _MODEL_STATE.get("model") is not None,
+        "period": period,
+        "ohlcv": series,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _verify_paddle_signature(raw_body: bytes, signature_header: str | None, secret: str) -> bool:
+    """Verify Paddle Billing v2 webhook signature (`ts=...;h1=...`)."""
+    if not secret:
+        # Skeleton mode when secret is not yet configured
+        return True
+    if not signature_header:
+        return False
+
+    parts: dict[str, str] = {}
+    for segment in signature_header.split(";"):
+        if "=" in segment:
+            k, v = segment.split("=", 1)
+            parts[k.strip()] = v.strip()
+
+    ts = parts.get("ts")
+    h1 = parts.get("h1")
+    if not ts or not h1:
+        return False
+
+    signed_payload = f"{ts}:".encode("utf-8") + raw_body
+    expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, h1)
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/health", tags=["System"])
+async def health_check() -> dict[str, Any]:
+    """Return AlphaDesk server health, ML model status, and integration readiness."""
+    meta = _MODEL_STATE.get("metadata") or {}
+    return {
+        "status": "ok",
+        "app": APP_NAME,
+        "domain": APP_DOMAIN,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "model": {
+            "loaded": _MODEL_STATE.get("model") is not None,
+            "name": meta.get("model_name"),
+            "version": meta.get("version"),
+            "trained_at": meta.get("trained_at"),
+            "feature_count": meta.get("feature_count", len(FEATURE_COLUMNS)),
+            "high_confidence_threshold": meta.get("high_confidence_threshold"),
+            "metrics": meta.get("metrics"),
+        },
+        "supabase": {
+            "configured": bool(SUPABASE_URL and SUPABASE_ANON_KEY),
+            "admin_configured": bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY),
+        },
+        "groq": {
+            "configured": bool(GROQ_API_KEY),
+            "model": GROQ_MODEL,
+        },
+        "universe_size": len(US_STOCK_UNIVERSE),
+        "sectors": get_sectors(),
+    }
+
+
+@app.get("/api/stocks", tags=["Market Intelligence"])
+async def list_stocks(
+    signal: str | None = Query(default=None, description="Filter by signal label (e.g. STRONG BUY)"),
+    sector: str | None = Query(default=None, description="Filter by sector"),
+    search: str | None = Query(default=None, description="Search by ticker or company name"),
+    min_score: int | None = Query(default=None, ge=0, le=100, description="Minimum confluence score"),
+    sort_by: Literal[
+        "confluence_score", "ml_bullish_prob", "change_percent", "market_cap", "ticker"
+    ] = Query(default="confluence_score"),
+    order: Literal["asc", "desc"] = Query(default="desc"),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    """List analyzed stocks from Supabase with filtering, search, and sorting."""
+    rows: list[dict[str, Any]] = []
+    source = "supabase"
+
+    client = _get_supabase_client(admin=False)
+    if client is not None:
+        try:
+            query = client.table("stocks").select("*")
+            if signal:
+                query = query.eq("signal_label", signal.upper().strip())
+            if sector:
+                query = query.ilike("sector", f"%{sector.strip()}%")
+            if min_score is not None:
+                query = query.gte("confluence_score", min_score)
+            if search:
+                needle = search.strip()
+                query = query.or_(f"ticker.ilike.%{needle}%,company_name.ilike.%{needle}%")
+            query = query.order(sort_by, desc=(order == "desc")).limit(limit)
+            response = query.execute()
+            rows = list(response.data or [])
+        except Exception as exc:
+            logger.warning("Supabase stocks query failed (%s); falling back to universe metadata.", exc)
+            rows = []
+
+    if not rows and not any([signal, sector, search, min_score is not None]):
+        # Graceful fallback before initial sync_to_supabase.py run
+        source = "universe_fallback"
+        rows = [
+            {
+                **item,
+                "current_price": None,
+                "change_percent": None,
+                "volume": None,
+                "market_cap": None,
+                "confluence_score": None,
+                "ml_bullish_prob": None,
+                "signal_label": None,
+                "support_level": None,
+                "resistance_level": None,
+                "pivot_point": None,
+                "indicators_json": {},
+                "executive_summary": (
+                    f"{item['company_name']} ({item['ticker']}) is tracked in the AlphaDesk "
+                    "universe. Run sync_to_supabase.py to populate live quantitative signals."
+                ),
+                "updated_at": None,
+            }
+            for item in US_STOCK_UNIVERSE[:limit]
+        ]
+
+    return {
+        "source": source,
+        "count": len(rows),
+        "sectors": get_sectors(),
+        "data": rows,
+    }
+
+
+@app.get("/api/stock/{ticker}", tags=["Market Intelligence"])
+async def get_stock_detail(
+    ticker: str,
+    period: Literal["1mo", "3mo", "6mo", "1y", "2y"] = Query(default="1y"),
+    refresh: bool = Query(default=False, description="Bypass 5-minute cache"),
+) -> dict[str, Any]:
+    """Return full live quantitative analysis for a single US stock ticker."""
+    normalized = _normalize_ticker(ticker)
+    cache_key = f"{normalized}:{period}"
+    now = time.monotonic()
+
+    if not refresh and cache_key in _STOCK_CACHE:
+        cached_at, payload = _STOCK_CACHE[cache_key]
+        if now - cached_at < _CACHE_TTL_SECONDS:
+            return {**payload, "cached": True}
+
+    analysis = _build_live_stock_analysis(normalized, period=period)
+    _STOCK_CACHE[cache_key] = (now, analysis)
+    return {**analysis, "cached": False}
+
+
+def _require_admin_access(x_admin_key: str | None) -> Any:
+    """Validate X-Admin-Key (if configured) and return a service_role Supabase client."""
+    if ADMIN_API_KEY and (not x_admin_key or not hmac.compare_digest(x_admin_key, ADMIN_API_KEY)):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing X-Admin-Key header.",
+        )
+
+    admin_client = _get_supabase_client(admin=True)
+    if admin_client is None or not SUPABASE_SERVICE_ROLE_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="SUPABASE_SERVICE_ROLE_KEY must be configured in backend/.env for admin operations.",
+        )
+    return admin_client
+
+
+def _fetch_target_profile(admin_client: Any, user_id: str) -> dict[str, Any]:
+    resp = admin_client.table("profiles").select("*").eq("id", user_id).execute()
+    if not resp.data:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User profile not found.")
+    return resp.data[0]
+
+
+def _is_owner_email(email: str | None) -> bool:
+    return bool(email and email.strip().lower() == OWNER_SUPER_ADMIN_EMAIL)
+
+
+@app.get("/api/settings", tags=["System"])
+async def get_public_settings() -> dict[str, Any]:
+    """Return non-sensitive platform configuration (daily quota limit, price, etc.)."""
+    defaults = {
+        "free_daily_analysis_limit": "3",
+        "pro_monthly_price": "19",
+        "maintenance_mode": "false",
+        "support_email": "support@mukisoft.tech",
+    }
+    client = _get_supabase_client(admin=False)
+    rows: list[dict[str, Any]] = []
+    if client is not None:
+        try:
+            resp = client.table("platform_settings").select("*").order("key").execute()
+            rows = list(resp.data or [])
+            for row in rows:
+                defaults[row["key"]] = row["value"]
+        except Exception as exc:
+            logger.warning("Could not read platform_settings (%s); using defaults.", exc)
+    return {"settings": defaults, "rows": rows}
+
+
+@app.post("/api/quota/consume", tags=["System"])
+async def consume_daily_analysis_quota(payload: QuotaConsumeRequest) -> dict[str, Any]:
+    """Atomically check and increment a logged-in free user's daily analysis quota."""
+    admin_client = _get_supabase_client(admin=True)
+    if admin_client is None or not SUPABASE_SERVICE_ROLE_KEY:
+        return {"persisted": False, "allowed": True, "reason": "service_role_not_configured"}
+
+    # Read configured free daily limit
+    limit = 3
+    try:
+        s_resp = (
+            admin_client.table("platform_settings")
+            .select("value")
+            .eq("key", "free_daily_analysis_limit")
+            .execute()
+        )
+        if s_resp.data:
+            limit = max(0, int(str(s_resp.data[0]["value"]).strip()))
+    except Exception:
+        pass
+
+    profile = _fetch_target_profile(admin_client, payload.user_id)
+    email = profile.get("email")
+    role = profile.get("role") or "user"
+    if _is_owner_email(email) or role in {"admin", "super_admin"}:
+        return {"persisted": True, "allowed": True, "unlimited": True, "count": 0, "limit": limit}
+
+    # Check active non-expired Pro entitlement
+    is_pro = bool(profile.get("is_pro"))
+    exp_raw = profile.get("pro_expires_at")
+    if is_pro and exp_raw:
+        try:
+            exp_dt = datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
+            if exp_dt < datetime.now(timezone.utc):
+                is_pro = False
+        except ValueError:
+            pass
+    if is_pro:
+        return {"persisted": True, "allowed": True, "unlimited": True, "count": 0, "limit": limit}
+
+    today_str = date.today().isoformat()
+    last_date = str(profile.get("daily_analyses_date") or "")
+    current_count = int(profile.get("daily_analyses_count") or 0) if last_date == today_str else 0
+
+    if current_count >= limit:
+        return {
+            "persisted": True,
+            "allowed": False,
+            "unlimited": False,
+            "count": current_count,
+            "limit": limit,
+        }
+
+    new_count = current_count + 1
+    admin_client.table("profiles").update(
+        {
+            "daily_analyses_count": new_count,
+            "daily_analyses_date": today_str,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+    ).eq("id", payload.user_id).execute()
+
+    return {
+        "persisted": True,
+        "allowed": True,
+        "unlimited": False,
+        "count": new_count,
+        "limit": limit,
+    }
+
+
+@app.get("/api/admin/users", tags=["Admin / ML"])
+async def admin_list_users(
+    search: str | None = Query(default=None),
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, Any]:
+    """List registered user profiles using service_role."""
+    admin_client = _require_admin_access(x_admin_key)
+    query = admin_client.table("profiles").select(
+        "id,email,full_name,role,is_pro,pro_expires_at,is_suspended,daily_analyses_count,daily_analyses_date,subscription_status,paddle_customer_id,created_at,updated_at"
+    )
+    if search and search.strip():
+        needle = search.strip()
+        query = query.or_(f"email.ilike.%{needle}%,full_name.ilike.%{needle}%")
+    resp = query.order("created_at", desc=True).execute()
+    return {"count": len(resp.data or []), "data": resp.data or []}
+
+
+@app.patch("/api/admin/users/{user_id}/pro", tags=["Admin / ML"])
+async def admin_toggle_user_pro(
+    user_id: str,
+    payload: ToggleProRequest,
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, Any]:
+    """Grant, extend, or revoke a user's Pro / Trial entitlement via service_role."""
+    admin_client = _require_admin_access(x_admin_key)
+    _fetch_target_profile(admin_client, user_id)
+
+    now = datetime.now(timezone.utc)
+    expires_at: str | None = None
+    if payload.is_pro:
+        if payload.pro_expires_at:
+            expires_at = payload.pro_expires_at
+        elif payload.days is not None:
+            expires_at = (now + timedelta(days=payload.days)).isoformat()
+        else:
+            expires_at = None  # Lifetime Pro
+
+    sub_status = payload.subscription_status or ("active" if payload.is_pro else "inactive")
+    update_body: dict[str, Any] = {
+        "is_pro": payload.is_pro,
+        "pro_expires_at": expires_at if payload.is_pro else None,
+        "subscription_status": sub_status,
+        "updated_at": now.isoformat(),
+    }
+    resp = admin_client.table("profiles").update(update_body).eq("id", user_id).execute()
+    if not resp.data:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User profile not found.")
+    return {"updated": True, "profile": resp.data[0]}
+
+
+@app.patch("/api/admin/users/{user_id}/role", tags=["Admin / ML"])
+async def admin_update_user_role(
+    user_id: str,
+    payload: UpdateRoleRequest,
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, Any]:
+    """Update a user's platform role (`user`, `admin`, `super_admin`)."""
+    admin_client = _require_admin_access(x_admin_key)
+    target = _fetch_target_profile(admin_client, user_id)
+    if _is_owner_email(target.get("email")) and payload.role != "super_admin":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The permanent owner account cannot be demoted from super_admin.",
+        )
+
+    resp = (
+        admin_client.table("profiles")
+        .update({"role": payload.role, "updated_at": datetime.now(timezone.utc).isoformat()})
+        .eq("id", user_id)
+        .execute()
+    )
+    return {"updated": True, "profile": resp.data[0]}
+
+
+@app.patch("/api/admin/users/{user_id}/suspend", tags=["Admin / ML"])
+async def admin_suspend_user(
+    user_id: str,
+    payload: SuspendUserRequest,
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, Any]:
+    """Suspend or unsuspend a user account."""
+    admin_client = _require_admin_access(x_admin_key)
+    target = _fetch_target_profile(admin_client, user_id)
+    if _is_owner_email(target.get("email")) and payload.is_suspended:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The permanent owner account cannot be suspended.",
+        )
+
+    new_status = "suspended" if payload.is_suspended else ("active" if target.get("is_pro") else "inactive")
+    resp = (
+        admin_client.table("profiles")
+        .update(
+            {
+                "is_suspended": payload.is_suspended,
+                "subscription_status": new_status,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        .eq("id", user_id)
+        .execute()
+    )
+    return {"updated": True, "profile": resp.data[0]}
+
+
+@app.delete("/api/admin/users/{user_id}", tags=["Admin / ML"])
+async def admin_delete_user(
+    user_id: str,
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, Any]:
+    """Delete a user account (profile + auth.users record when permitted)."""
+    admin_client = _require_admin_access(x_admin_key)
+    target = _fetch_target_profile(admin_client, user_id)
+    if _is_owner_email(target.get("email")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The permanent owner account cannot be deleted.",
+        )
+
+    try:
+        admin_client.auth.admin.delete_user(user_id)
+    except Exception as exc:
+        logger.warning("auth.admin.delete_user fallback to profile delete (%s)", exc)
+        admin_client.table("profiles").delete().eq("id", user_id).execute()
+
+    return {"deleted": True, "id": user_id}
+
+
+# --- Promo Coupons CRUD ---
+
+
+@app.get("/api/admin/coupons", tags=["Admin / Coupons"])
+async def admin_list_coupons(
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, Any]:
+    admin_client = _require_admin_access(x_admin_key)
+    resp = admin_client.table("coupons").select("*").order("created_at", desc=True).execute()
+    return {"count": len(resp.data or []), "data": resp.data or []}
+
+
+@app.post("/api/admin/coupons", status_code=status.HTTP_201_CREATED, tags=["Admin / Coupons"])
+async def admin_create_coupon(
+    payload: CouponCreateRequest,
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, Any]:
+    admin_client = _require_admin_access(x_admin_key)
+    body = {
+        "code": payload.code.strip().upper(),
+        "discount_percent": payload.discount_percent,
+        "max_uses": payload.max_uses,
+        "expires_at": payload.expires_at or None,
+        "is_active": payload.is_active,
+    }
+    resp = admin_client.table("coupons").insert(body).execute()
+    return {"created": True, "coupon": resp.data[0]}
+
+
+@app.patch("/api/admin/coupons/{coupon_id}", tags=["Admin / Coupons"])
+async def admin_update_coupon(
+    coupon_id: str,
+    payload: CouponUpdateRequest,
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, Any]:
+    admin_client = _require_admin_access(x_admin_key)
+    updates = payload.model_dump(exclude_unset=True)
+    if "code" in updates and updates["code"] is not None:
+        updates["code"] = updates["code"].strip().upper()
+    resp = admin_client.table("coupons").update(updates).eq("id", coupon_id).execute()
+    if not resp.data:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Coupon not found.")
+    return {"updated": True, "coupon": resp.data[0]}
+
+
+@app.delete("/api/admin/coupons/{coupon_id}", tags=["Admin / Coupons"])
+async def admin_delete_coupon(
+    coupon_id: str,
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, Any]:
+    admin_client = _require_admin_access(x_admin_key)
+    admin_client.table("coupons").delete().eq("id", coupon_id).execute()
+    return {"deleted": True, "id": coupon_id}
+
+
+# --- Platform Settings CRUD ---
+
+
+@app.get("/api/admin/settings", tags=["Admin / Settings"])
+async def admin_list_settings(
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, Any]:
+    admin_client = _require_admin_access(x_admin_key)
+    resp = admin_client.table("platform_settings").select("*").order("key").execute()
+    return {"count": len(resp.data or []), "data": resp.data or []}
+
+
+@app.put("/api/admin/settings/{key}", tags=["Admin / Settings"])
+async def admin_upsert_setting(
+    key: str,
+    payload: SettingUpsertRequest,
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, Any]:
+    admin_client = _require_admin_access(x_admin_key)
+    clean_key = key.strip().lower().replace(" ", "_")
+    if not clean_key:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Setting key is required.")
+    body = {
+        "key": clean_key,
+        "value": payload.value,
+        "description": payload.description,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    resp = admin_client.table("platform_settings").upsert(body, on_conflict="key").execute()
+    return {"saved": True, "setting": resp.data[0]}
+
+
+@app.delete("/api/admin/settings/{key}", tags=["Admin / Settings"])
+async def admin_delete_setting(
+    key: str,
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, Any]:
+    admin_client = _require_admin_access(x_admin_key)
+    admin_client.table("platform_settings").delete().eq("key", key.strip()).execute()
+    return {"deleted": True, "key": key.strip()}
+
+
+@app.post("/api/ml/retrain", status_code=status.HTTP_202_ACCEPTED, tags=["Admin / ML"])
+async def trigger_ml_retrain(
+    payload: RetrainRequest,
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+) -> dict[str, Any]:
+    """Admin trigger skeleton for kicking off an XGBoost retraining job.
+
+    In production, enqueue `backend.ml.train_model.train()` on a dedicated
+    worker (Celery / Cloud Run Job / GitHub Actions workflow) and reload the
+    artifact upon completion.
+    """
+    if ADMIN_API_KEY:
+        if not x_admin_key or not hmac.compare_digest(x_admin_key, ADMIN_API_KEY):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or missing X-Admin-Key header.",
+            )
+
+    job_id = f"retrain-{int(time.time())}"
+    logger.info(
+        "ML retrain trigger accepted (skeleton): job_id=%s years=%d horizon=%d target_pct=%.4f",
+        job_id,
+        payload.years,
+        payload.horizon,
+        payload.target_pct,
+    )
+    return {
+        "status": "accepted",
+        "job_id": job_id,
+        "mode": "skeleton",
+        "auth_enforced": bool(ADMIN_API_KEY),
+        "params": payload.model_dump(),
+        "message": (
+            "Retrain trigger received. Wire this endpoint to a background worker "
+            "calling `backend.ml.train_model.train(...)` and `sync_to_supabase.sync_stocks()`."
+        ),
+        "queued_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.post("/api/webhooks/paddle", tags=["Billing"])
+async def paddle_webhook(
+    request: Request,
+    paddle_signature: str | None = Header(default=None, alias="Paddle-Signature"),
+) -> dict[str, Any]:
+    """Production Paddle Billing v2 webhook handler to sync `public.profiles.is_pro`.
+
+    Verifies HMAC-SHA256 `Paddle-Signature` (`ts=...;h1=...`) when
+    `PADDLE_WEBHOOK_SECRET` is configured in backend/.env.
+    """
+    raw_body = await request.body()
+    if not _verify_paddle_signature(raw_body, paddle_signature, PADDLE_WEBHOOK_SECRET):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Paddle webhook signature.",
+        )
+
+    try:
+        event = json.loads(raw_body.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Malformed JSON webhook body: {exc}",
+        ) from exc
+
+    event_type = str(event.get("event_type", "")).strip()
+    data = event.get("data") or {}
+    custom_data = data.get("custom_data") or {}
+    customer_obj = data.get("customer") or {}
+
+    user_id = str(custom_data.get("user_id") or "").strip() or None
+    email = (
+        str(custom_data.get("email") or customer_obj.get("email") or "").strip().lower()
+        or None
+    )
+    customer_id = str(data.get("customer_id") or customer_obj.get("id") or "").strip() or None
+    subscription_id = (
+        str(data.get("subscription_id") or "").strip()
+        or (str(data.get("id") or "").strip() if event_type.startswith("subscription.") else "")
+        or None
+    )
+    coupon_code = str(custom_data.get("coupon_code") or "").strip().upper() or None
+    raw_status = str(data.get("status", "")).lower().strip()
+
+    # Map Paddle Billing v2 events -> AlphaDesk entitlement state
+    active_events = {
+        "subscription.activated",
+        "subscription.created",
+        "subscription.resumed",
+        "transaction.completed",
+    }
+    inactive_events = {
+        "subscription.canceled",
+        "subscription.paused",
+    }
+
+    is_pro: bool | None = None
+    sub_status: str | None = None
+
+    if event_type in active_events:
+        is_pro = True
+        sub_status = "trialing" if raw_status == "trialing" else "active"
+    elif event_type == "subscription.past_due" or raw_status == "past_due":
+        is_pro = False
+        sub_status = "past_due"
+    elif event_type in inactive_events or raw_status in {"canceled", "paused"}:
+        is_pro = False
+        sub_status = "canceled" if ("cancel" in event_type or raw_status == "canceled") else "paused"
+    elif event_type == "subscription.updated":
+        if raw_status in {"active", "trialing"}:
+            is_pro = True
+            sub_status = raw_status
+        elif raw_status in {"canceled", "paused", "past_due"}:
+            is_pro = False
+            sub_status = raw_status
+
+    updated = False
+    matched_identifier = user_id or email or customer_id
+
+    if is_pro is not None and matched_identifier:
+        admin_client = _get_supabase_client(admin=True)
+        if admin_client is not None and SUPABASE_SERVICE_ROLE_KEY:
+            try:
+                # Resolve existing profile (by user_id -> email -> paddle_customer_id)
+                profile_row: dict[str, Any] | None = None
+                if user_id:
+                    r = admin_client.table("profiles").select("id,email,role").eq("id", user_id).execute()
+                    profile_row = r.data[0] if r.data else None
+                if profile_row is None and email:
+                    r = admin_client.table("profiles").select("id,email,role").ilike("email", email).execute()
+                    profile_row = r.data[0] if r.data else None
+                if profile_row is None and customer_id:
+                    r = (
+                        admin_client.table("profiles")
+                        .select("id,email,role")
+                        .eq("paddle_customer_id", customer_id)
+                        .execute()
+                    )
+                    profile_row = r.data[0] if r.data else None
+
+                if profile_row is not None:
+                    target_email = profile_row.get("email")
+                    update_payload: dict[str, Any] = {
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                    if customer_id:
+                        update_payload["paddle_customer_id"] = customer_id
+                    if subscription_id:
+                        update_payload["paddle_subscription_id"] = subscription_id
+
+                    # Protect permanent super_admin owner from accidental webhook downgrade
+                    if _is_owner_email(target_email) and not is_pro:
+                        logger.info(
+                            "Ignoring Paddle downgrade on permanent super_admin %s (%s).",
+                            target_email,
+                            event_type,
+                        )
+                    else:
+                        update_payload["is_pro"] = is_pro
+                        if sub_status:
+                            update_payload["subscription_status"] = sub_status
+                        if is_pro:
+                            update_payload["pro_expires_at"] = None
+
+                    admin_client.table("profiles").update(update_payload).eq(
+                        "id", profile_row["id"]
+                    ).execute()
+                    updated = True
+                    logger.info(
+                        "Paddle webhook %s updated profile %s (is_pro=%s, status=%s).",
+                        event_type,
+                        profile_row["id"],
+                        is_pro,
+                        sub_status,
+                    )
+
+                    # Increment promo coupon usage count on successful conversion
+                    if is_pro and coupon_code and event_type in {"subscription.activated", "transaction.completed"}:
+                        try:
+                            c_resp = (
+                                admin_client.table("coupons")
+                                .select("id,used_count")
+                                .eq("code", coupon_code)
+                                .execute()
+                            )
+                            if c_resp.data:
+                                c_row = c_resp.data[0]
+                                admin_client.table("coupons").update(
+                                    {"used_count": int(c_row.get("used_count") or 0) + 1}
+                                ).eq("id", c_row["id"]).execute()
+                        except Exception as c_exc:
+                            logger.warning("Failed to increment coupon %s usage: %s", coupon_code, c_exc)
+                else:
+                    logger.warning(
+                        "Paddle webhook %s could not match profile (%s).",
+                        event_type,
+                        matched_identifier,
+                    )
+            except Exception as exc:
+                logger.exception("Failed to apply Paddle webhook update: %s", exc)
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Database error while processing Paddle webhook.",
+                ) from exc
+        else:
+            logger.warning(
+                "Paddle webhook %s received, but SUPABASE_SERVICE_ROLE_KEY is not configured.",
+                event_type,
+            )
+
+    return {
+        "received": True,
+        "event_type": event_type,
+        "signature_verified": bool(PADDLE_WEBHOOK_SECRET),
+        "profile_updated": updated,
+        "matched": matched_identifier,
+        "is_pro": is_pro,
+        "subscription_status": sub_status,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Watchlist Auto-Upsert Toggle (prevents FK errors for any US ticker)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/watchlist/toggle", tags=["Market Intelligence"])
+async def toggle_watchlist_item(payload: WatchlistToggleRequest) -> dict[str, Any]:
+    """Toggle a ticker inside public.watchlists, auto-upserting public.stocks if missing."""
+    ticker = _normalize_ticker(payload.ticker)
+    admin_client = _get_supabase_client(admin=True)
+    if admin_client is None or not SUPABASE_SERVICE_ROLE_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="SUPABASE_SERVICE_ROLE_KEY is required for watchlist auto-sync.",
+        )
+
+    try:
+        existing = (
+            admin_client.table("watchlists")
+            .select("id")
+            .eq("user_id", payload.user_id)
+            .eq("ticker", ticker)
+            .execute()
+        )
+        if existing.data:
+            admin_client.table("watchlists").delete().eq("user_id", payload.user_id).eq(
+                "ticker", ticker
+            ).execute()
+            return {
+                "saved": False,
+                "ticker": ticker,
+                "message": f"Removed {ticker} from your watchlist.",
+            }
+
+        # Ensure ticker exists in public.stocks to satisfy FK constraint
+        stock_check = (
+            admin_client.table("stocks").select("ticker").eq("ticker", ticker).execute()
+        )
+        if not stock_check.data:
+            analysis = _build_live_stock_analysis(ticker, period="1y")
+            stock_row = {
+                "ticker": analysis["ticker"],
+                "company_name": analysis["company_name"],
+                "sector": analysis["sector"],
+                "industry": analysis["industry"],
+                "current_price": analysis["current_price"],
+                "change_percent": analysis["change_percent"],
+                "volume": analysis["volume"],
+                "market_cap": analysis["market_cap"],
+                "confluence_score": analysis["confluence_score"],
+                "ml_bullish_prob": analysis["ml_bullish_prob"],
+                "signal_label": analysis["signal_label"],
+                "support_level": analysis["support_level"],
+                "resistance_level": analysis["resistance_level"],
+                "pivot_point": analysis["pivot_point"],
+                "indicators_json": {
+                    **analysis["indicators"],
+                    "confluence_breakdown": analysis["confluence_breakdown"],
+                },
+                "executive_summary": analysis["executive_summary"],
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            admin_client.table("stocks").upsert(stock_row, on_conflict="ticker").execute()
+            logger.info("Auto-upserted missing ticker %s into public.stocks for watchlist.", ticker)
+
+        admin_client.table("watchlists").insert(
+            {"user_id": payload.user_id, "ticker": ticker}
+        ).execute()
+        return {
+            "saved": True,
+            "ticker": ticker,
+            "message": f"{ticker} saved to your AlphaDesk watchlist.",
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Watchlist toggle failed for %s: %s", ticker, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Could not update watchlist for {ticker}: {exc}",
+        ) from exc
+
+
+# ---------------------------------------------------------------------------
+# Groq AI Real-Time Verdict Endpoint
+# ---------------------------------------------------------------------------
+
+_ALLOWED_VERDICTS = {
+    "STRONG BUY",
+    "BUY",
+    "HOLD / WAIT",
+    "SELL",
+    "STRONG SELL",
+}
+
+
+def _build_deterministic_ai_fallback(analysis: dict[str, Any]) -> dict[str, Any]:
+    """Structured fallback verdict when Groq API is unavailable or unconfigured."""
+    sig = str(analysis.get("signal_label") or "HOLD").upper()
+    verdict = "HOLD / WAIT" if sig == "HOLD" else sig
+    price = float(analysis["current_price"])
+    s1 = float(analysis["levels"]["support_s1"])
+    s2 = float(analysis["levels"]["support_s2"])
+    r1 = float(analysis["levels"]["resistance_r1"])
+    r2 = float(analysis["levels"]["resistance_r2"])
+    pivot = float(analysis["levels"]["pivot_point"])
+
+    entry_low = min(s1, price) if s1 < price else price * 0.985
+    entry_high = min(pivot, price) if pivot < price * 1.01 else price
+    if entry_high < entry_low:
+        entry_low, entry_high = entry_high, entry_low
+
+    if verdict in {"STRONG BUY", "BUY"}:
+        headline = f"Constructive trend setup — watch pullback entries near ${s1:,.2f} (S1) toward ${r1:,.2f} (R1)."
+        stop = s1 if s1 < price else price * 0.96
+    elif verdict in {"SELL", "STRONG SELL"}:
+        headline = f"Defensive structure below key averages — watch resistance rejection near ${r1:,.2f} (R1)."
+        stop = r1 if r1 > price else price * 1.04
+    else:
+        headline = f"Balanced range near Pivot ${pivot:,.2f} — wait for decisive break beyond ${r1:,.2f} or ${s1:,.2f}."
+        stop = s2 if s2 < price else price * 0.96
+
+    return {
+        "ticker": analysis["ticker"],
+        "verdict": verdict,
+        "action_headline": headline,
+        "entry_zone": f"${entry_low:,.2f} – ${entry_high:,.2f}",
+        "stop_loss": f"${stop:,.2f}",
+        "target_1": f"${r1:,.2f}",
+        "target_2": f"${r2:,.2f}",
+        "ai_summary": analysis["executive_summary"],
+        "risk_note": (
+            "Elevated volatility or macro shocks can invalidate technical levels rapidly. "
+            "For educational and analytical purposes only — not financial advice."
+        ),
+        "source": "deterministic_fallback",
+        "model": GROQ_MODEL,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.post("/api/stock/{ticker}/ai-brief", tags=["AI Intelligence"])
+async def generate_stock_ai_brief(
+    ticker: str,
+    refresh: bool = Query(default=False, description="Bypass 15-minute AI brief cache"),
+) -> dict[str, Any]:
+    """Generate a real-time structured institutional verdict using Groq AI."""
+    normalized = _normalize_ticker(ticker)
+    now = time.monotonic()
+
+    if not refresh and normalized in _AI_BRIEF_CACHE:
+        cached_at, cached_payload = _AI_BRIEF_CACHE[normalized]
+        if now - cached_at < _AI_BRIEF_TTL_SECONDS:
+            return {**cached_payload, "cached": True}
+
+    analysis = _build_live_stock_analysis(normalized, period="1y")
+    if not GROQ_API_KEY:
+        fallback = _build_deterministic_ai_fallback(analysis)
+        _AI_BRIEF_CACHE[normalized] = (now, fallback)
+        return {**fallback, "cached": False}
+
+    ind = analysis["indicators"]
+    lvl = analysis["levels"]
+    ml_prob_pct = (
+        f"{analysis['ml_bullish_prob'] * 100:.1f}%"
+        if analysis.get("ml_bullish_prob") is not None
+        else "N/A"
+    )
+
+    system_prompt = (
+        "You are a senior quantitative equity strategist at an institutional research desk. "
+        "Respond ONLY with a valid JSON object using exactly these keys: "
+        '"verdict" (must be one of: "STRONG BUY", "BUY", "HOLD / WAIT", "SELL", "STRONG SELL"), '
+        '"action_headline" (max 14 words, crisp actionable level to watch), '
+        '"entry_zone" (formatted USD range string like "$132.50 – $135.20"), '
+        '"stop_loss" (formatted USD price string like "$129.80"), '
+        '"target_1" (formatted USD price string matching Resistance R1 or logical level), '
+        '"target_2" (formatted USD price string matching Resistance R2 or logical level), '
+        '"ai_summary" (3 to 4 concise institutional sentences citing actual indicators and levels), '
+        '"risk_note" (1 concise risk caveat ending with "For educational purposes only — not financial advice."). '
+        "Stay objective, data-driven, and never promise guaranteed returns."
+    )
+
+    user_prompt = (
+        f"Ticker: {analysis['ticker']} ({analysis['company_name']})\n"
+        f"Sector: {analysis['sector']} | Industry: {analysis['industry']}\n"
+        f"Spot Price: ${analysis['current_price']:,.2f} | 1D Change: {analysis['change_percent']:+.2f}%\n"
+        f"Confluence Score: {analysis['confluence_score']}/100 | Quantitative Signal: {analysis['signal_label']}\n"
+        f"ML 5-Day +3% Breakout Probability: {ml_prob_pct}\n"
+        f"RSI(14): {ind.get('rsi_14', 0):.1f} | MACD: {ind.get('macd', 0):.3f} | "
+        f"Signal: {ind.get('macd_signal', 0):.3f} | Hist: {ind.get('macd_hist', 0):+.3f}\n"
+        f"ADX(14): {ind.get('adx_14', 0):.1f} | ATR(14): ${ind.get('atr_14', 0):.2f} | "
+        f"Volume Ratio: {ind.get('volume_ratio', 1):.2f}x\n"
+        f"EMA20: ${ind.get('ema_20', 0):.2f} | EMA50: ${ind.get('ema_50', 0):.2f} | EMA200: ${ind.get('ema_200', 0):.2f}\n"
+        f"Key Floor Levels -> Support S2: ${lvl['support_s2']:.2f} | Support S1: ${lvl['support_s1']:.2f} | "
+        f"Pivot: ${lvl['pivot_point']:.2f} | Resistance R1: ${lvl['resistance_r1']:.2f} | Resistance R2: ${lvl['resistance_r2']:.2f}\n"
+        "Generate the structured institutional verdict JSON."
+    )
+
+    candidate_models = list(
+        dict.fromkeys([GROQ_MODEL, "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"])
+    )
+
+    try:
+        raw_content: str | None = None
+        used_model = GROQ_MODEL
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            for model_id in candidate_models:
+                resp = await client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {GROQ_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": model_id,
+                        "temperature": 0.25,
+                        "max_tokens": 600,
+                        "response_format": {"type": "json_object"},
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    },
+                )
+                if resp.status_code == 200:
+                    body = resp.json()
+                    raw_content = body["choices"][0]["message"]["content"]
+                    used_model = model_id
+                    break
+                logger.warning(
+                    "Groq model %s returned HTTP %s: %s",
+                    model_id,
+                    resp.status_code,
+                    resp.text[:220],
+                )
+                if resp.status_code not in {400, 404}:
+                    break
+
+        if not raw_content:
+            fallback = _build_deterministic_ai_fallback(analysis)
+            return {**fallback, "cached": False}
+
+        parsed = json.loads(raw_content)
+
+        verdict_raw = str(parsed.get("verdict") or "").upper().strip()
+        if verdict_raw == "HOLD":
+            verdict_raw = "HOLD / WAIT"
+        if verdict_raw not in _ALLOWED_VERDICTS:
+            fallback_sig = str(analysis.get("signal_label") or "HOLD").upper()
+            verdict_raw = "HOLD / WAIT" if fallback_sig == "HOLD" else fallback_sig
+
+        result = {
+            "ticker": analysis["ticker"],
+            "verdict": verdict_raw,
+            "action_headline": str(parsed.get("action_headline") or "").strip(),
+            "entry_zone": str(parsed.get("entry_zone") or f"${lvl['support_s1']:,.2f} – ${analysis['current_price']:,.2f}"),
+            "stop_loss": str(parsed.get("stop_loss") or f"${lvl['support_s1']:,.2f}"),
+            "target_1": str(parsed.get("target_1") or f"${lvl['resistance_r1']:,.2f}"),
+            "target_2": str(parsed.get("target_2") or f"${lvl['resistance_r2']:,.2f}"),
+            "ai_summary": str(parsed.get("ai_summary") or analysis["executive_summary"]).strip(),
+            "risk_note": str(
+                parsed.get("risk_note")
+                or "For educational and analytical purposes only — not financial advice."
+            ).strip(),
+            "source": "groq",
+            "model": used_model,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _AI_BRIEF_CACHE[normalized] = (now, result)
+        return {**result, "cached": False}
+    except Exception as exc:
+        logger.warning("Groq AI brief failed for %s (%s); using deterministic fallback.", normalized, exc)
+        fallback = _build_deterministic_ai_fallback(analysis)
+        return {**fallback, "cached": False}

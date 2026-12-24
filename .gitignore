@@ -1,0 +1,33 @@
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+backend/.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Trained ML Artifacts (remove line below if you want to commit trained models)
+backend/ml/models/*.pkl
+backend/ml/models/*.joblib
+
+# Node / Frontend (Prompt 2)
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

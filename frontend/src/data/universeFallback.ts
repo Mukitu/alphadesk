@@ -1,0 +1,85 @@
+import type { StockRecord } from '../types/stock';
+
+/**
+ * Mirrors `backend/ml/universe.py` (50 liquid US stocks).
+ * Contains static reference metadata ONLY — market prices and ML signals
+ * are always loaded live from FastAPI / Supabase Realtime.
+ */
+const UNIVERSE_META: Array<[string, string, string, string]> = [
+  ['AAPL', 'Apple Inc.', 'Technology', 'Consumer Electronics'],
+  ['MSFT', 'Microsoft Corporation', 'Technology', 'Software - Infrastructure'],
+  ['NVDA', 'NVIDIA Corporation', 'Technology', 'Semiconductors'],
+  ['AVGO', 'Broadcom Inc.', 'Technology', 'Semiconductors'],
+  ['AMD', 'Advanced Micro Devices, Inc.', 'Technology', 'Semiconductors'],
+  ['ORCL', 'Oracle Corporation', 'Technology', 'Software - Infrastructure'],
+  ['CRM', 'Salesforce, Inc.', 'Technology', 'Software - Application'],
+  ['ADBE', 'Adobe Inc.', 'Technology', 'Software - Infrastructure'],
+  ['QCOM', 'QUALCOMM Incorporated', 'Technology', 'Semiconductors'],
+  ['TXN', 'Texas Instruments Incorporated', 'Technology', 'Semiconductors'],
+  ['MU', 'Micron Technology, Inc.', 'Technology', 'Semiconductors'],
+  ['INTC', 'Intel Corporation', 'Technology', 'Semiconductors'],
+  ['NOW', 'ServiceNow, Inc.', 'Technology', 'Software - Application'],
+  ['PANW', 'Palo Alto Networks, Inc.', 'Technology', 'Software - Infrastructure'],
+  ['CRWD', 'CrowdStrike Holdings, Inc.', 'Technology', 'Software - Infrastructure'],
+  ['PLTR', 'Palantir Technologies Inc.', 'Technology', 'Software - Infrastructure'],
+  ['GOOGL', 'Alphabet Inc.', 'Communication Services', 'Internet Content & Information'],
+  ['META', 'Meta Platforms, Inc.', 'Communication Services', 'Internet Content & Information'],
+  ['NFLX', 'Netflix, Inc.', 'Communication Services', 'Entertainment'],
+  ['DIS', 'The Walt Disney Company', 'Communication Services', 'Entertainment'],
+  ['TMUS', 'T-Mobile US, Inc.', 'Communication Services', 'Telecom Services'],
+  ['AMZN', 'Amazon.com, Inc.', 'Consumer Discretionary', 'Internet Retail'],
+  ['TSLA', 'Tesla, Inc.', 'Consumer Discretionary', 'Auto Manufacturers'],
+  ['HD', 'The Home Depot, Inc.', 'Consumer Discretionary', 'Home Improvement Retail'],
+  ['MCD', "McDonald's Corporation", 'Consumer Discretionary', 'Restaurants'],
+  ['NKE', 'NIKE, Inc.', 'Consumer Discretionary', 'Footwear & Accessories'],
+  ['SBUX', 'Starbucks Corporation', 'Consumer Discretionary', 'Restaurants'],
+  ['BKNG', 'Booking Holdings Inc.', 'Consumer Discretionary', 'Travel Services'],
+  ['JPM', 'JPMorgan Chase & Co.', 'Financials', 'Banks - Diversified'],
+  ['BRK-B', 'Berkshire Hathaway Inc.', 'Financials', 'Insurance - Diversified'],
+  ['V', 'Visa Inc.', 'Financials', 'Credit Services'],
+  ['MA', 'Mastercard Incorporated', 'Financials', 'Credit Services'],
+  ['BAC', 'Bank of America Corporation', 'Financials', 'Banks - Diversified'],
+  ['GS', 'The Goldman Sachs Group, Inc.', 'Financials', 'Capital Markets'],
+  ['MS', 'Morgan Stanley', 'Financials', 'Capital Markets'],
+  ['WFC', 'Wells Fargo & Company', 'Financials', 'Banks - Diversified'],
+  ['LLY', 'Eli Lilly and Company', 'Healthcare', 'Drug Manufacturers - General'],
+  ['UNH', 'UnitedHealth Group Incorporated', 'Healthcare', 'Healthcare Plans'],
+  ['JNJ', 'Johnson & Johnson', 'Healthcare', 'Drug Manufacturers - General'],
+  ['ABBV', 'AbbVie Inc.', 'Healthcare', 'Drug Manufacturers - General'],
+  ['MRK', 'Merck & Co., Inc.', 'Healthcare', 'Drug Manufacturers - General'],
+  ['PFE', 'Pfizer Inc.', 'Healthcare', 'Drug Manufacturers - General'],
+  ['XOM', 'Exxon Mobil Corporation', 'Energy', 'Oil & Gas Integrated'],
+  ['CVX', 'Chevron Corporation', 'Energy', 'Oil & Gas Integrated'],
+  ['COP', 'ConocoPhillips', 'Energy', 'Oil & Gas E&P'],
+  ['CAT', 'Caterpillar Inc.', 'Industrials', 'Farm & Heavy Construction Machinery'],
+  ['BA', 'The Boeing Company', 'Industrials', 'Aerospace & Defense'],
+  ['GE', 'GE Aerospace', 'Industrials', 'Aerospace & Defense'],
+  ['WMT', 'Walmart Inc.', 'Consumer Staples', 'Discount Stores'],
+  ['COST', 'Costco Wholesale Corporation', 'Consumer Staples', 'Discount Stores'],
+];
+
+export const UNIVERSE_FALLBACK_STOCKS: StockRecord[] = UNIVERSE_META.map(
+  ([ticker, company_name, sector, industry]) => ({
+    ticker,
+    company_name,
+    sector,
+    industry,
+    current_price: null,
+    change_percent: null,
+    volume: null,
+    market_cap: null,
+    confluence_score: null,
+    ml_bullish_prob: null,
+    signal_label: null,
+    support_level: null,
+    resistance_level: null,
+    pivot_point: null,
+    indicators_json: {},
+    executive_summary: null,
+    updated_at: null,
+  }),
+);
+
+export const UNIVERSE_SECTORS: string[] = Array.from(
+  new Set(UNIVERSE_META.map((row) => row[2])),
+).sort();
