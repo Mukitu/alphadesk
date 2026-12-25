@@ -5,9 +5,11 @@ import {
   ArrowLeft,
   Bookmark,
   BookmarkCheck,
+  Check,
   ChevronRight,
   RefreshCw,
   ServerOff,
+  Share2,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
@@ -70,6 +72,7 @@ export function StockDetailPage({ health }: StockDetailPageProps) {
   const [aiBrief, setAiBrief] = useState<AiBriefResponse | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [linkCopied, setLinkCopied] = useState(false);
 
   const reportRef = useRef<HTMLDivElement>(null);
 
@@ -183,6 +186,46 @@ export function StockDetailPage({ health }: StockDetailPageProps) {
       active = false;
     };
   }, [user, ticker]);
+
+  const handleCopyShareLink = useCallback(async () => {
+    const shareUrl = window.location.href;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = shareUrl;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }
+    setLinkCopied(true);
+    setWatchlistToast('Link copied! Share it anywhere.');
+    window.setTimeout(() => {
+      setLinkCopied(false);
+      setWatchlistToast(null);
+    }, 3000);
+  }, []);
+
+  const handleShareClick = useCallback(async () => {
+    const shareUrl = window.location.href;
+    const isTouchOrMobile = window.matchMedia?.('(pointer: coarse)').matches;
+    if (isTouchOrMobile && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: `${ticker} Quant Analysis | AlphaDesk`,
+          text: `Live quantitative analysis & ML breakout signal for ${ticker} on AlphaDesk.`,
+          url: shareUrl,
+        });
+        return;
+      } catch {
+        // User canceled native sheet — fall through quietly
+      }
+    }
+    await handleCopyShareLink();
+  }, [ticker, handleCopyShareLink]);
 
   const handlePeriodChange = (nextPeriod: ChartPeriod) => {
     setPeriod(nextPeriod);
@@ -384,7 +427,30 @@ export function StockDetailPage({ health }: StockDetailPageProps) {
                       {watchlisted ? 'Saved to Watchlist' : 'Save to Watchlist'}
                     </button>
 
-                    <ExportReportMenu ticker={data.ticker} reportRef={reportRef} />
+                    <ExportReportMenu
+                      ticker={data.ticker}
+                      reportRef={reportRef}
+                      onCopyLink={handleCopyShareLink}
+                    />
+
+                    <button
+                      type="button"
+                      onClick={() => void handleShareClick()}
+                      className={cn(
+                        'inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-semibold shadow-sm transition',
+                        linkCopied
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                          : 'border-slate-200 bg-white text-slate-800 hover:border-slate-300 hover:bg-slate-50',
+                      )}
+                      title="Share stock report link"
+                    >
+                      {linkCopied ? (
+                        <Check className="h-3.5 w-3.5" />
+                      ) : (
+                        <Share2 className="h-3.5 w-3.5 text-slate-600" />
+                      )}
+                      {linkCopied ? 'Link Copied!' : 'Share Link'}
+                    </button>
 
                     <button
                       type="button"
