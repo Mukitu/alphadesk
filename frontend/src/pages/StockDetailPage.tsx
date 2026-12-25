@@ -135,12 +135,18 @@ export function StockDetailPage({ health }: StockDetailPageProps) {
     void loadStock('1y', true);
   }, [ticker, loadStock]);
 
-  // Fetch real-time Groq AI verdict once stock detail is ready
+  const isProUnlocked = isPro || isAdmin || (Boolean(user) && quotaAllowed);
+
+  // Fetch real-time AlphaDesk Quant AI verdict ONLY when unlocked behind ProGate
   useEffect(() => {
     if (!data || !ticker) return;
+    if (!isProUnlocked) {
+      setAiBrief(null);
+      return;
+    }
     if (aiBrief?.ticker === data.ticker) return;
     void loadAiBrief(false);
-  }, [data, ticker, aiBrief?.ticker, loadAiBrief]);
+  }, [data, ticker, isProUnlocked, aiBrief?.ticker, loadAiBrief]);
 
   // Evaluate daily free analysis quota once stock loads
   useEffect(() => {
@@ -245,7 +251,7 @@ export function StockDetailPage({ health }: StockDetailPageProps) {
     setWatchlistToast(null);
     try {
       // Primary: backend auto-upserts missing tickers into public.stocks before inserting into watchlists
-      const res = await toggleWatchlistRemote(user.id, ticker);
+      const res = await toggleWatchlistRemote(ticker);
       setWatchlisted(res.saved);
       setWatchlistToast(res.message);
     } catch {
@@ -609,7 +615,7 @@ export function StockDetailPage({ health }: StockDetailPageProps) {
 
             {/* FREEMIUM BLUR / UNLOCK SECTION */}
             <ProGate
-              isPro={isPro || isAdmin || (Boolean(user) && quotaAllowed)}
+              isPro={isProUnlocked}
               title={
                 user && !quotaAllowed
                   ? isSuspended

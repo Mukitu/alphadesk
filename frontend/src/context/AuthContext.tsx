@@ -278,7 +278,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       // Sync to Supabase via backend service_role helper (non-blocking)
       try {
-        const remote = await consumeQuotaRemote(user.id);
+        const remote = await consumeQuotaRemote();
         if (remote.persisted && typeof remote.count === 'number') {
           setDailyUsedCount(Math.max(nextUsed, remote.count));
           return {

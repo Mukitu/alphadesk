@@ -89,15 +89,16 @@ drop trigger if exists trg_profiles_owner_super_admin on public.profiles;
 drop trigger if exists trg_profiles_01_protect_billing on public.profiles;
 drop trigger if exists trg_profiles_02_auto_promote_super_admin on public.profiles;
 
--- Runs FIRST (01): prevents non-service_role clients from altering billing/role fields,
--- while permitting auto_promote_super_admin() (02) and service_role updates cleanly.
+-- Runs FIRST (01): prevents non-service_role clients from altering email, role,
+-- billing, suspension, or daily free quota fields. Uses OLD.email (never NEW.email)
+-- to eliminate privilege escalation via self-update.
 create or replace function public.protect_profile_billing_fields()
 returns trigger
 language plpgsql
 as $$
 begin
-    if coalesce(auth.role(), '') <> 'service_role'
-       and lower(coalesce(new.email, '')) <> 'mukituislamnishat@gmail.com' then
+    if coalesce(auth.role(), '') <> 'service_role' then
+        new.email = old.email;
         new.role = old.role;
         new.is_pro = old.is_pro;
         new.pro_expires_at = old.pro_expires_at;
@@ -105,18 +106,22 @@ begin
         new.paddle_customer_id = old.paddle_customer_id;
         new.paddle_subscription_id = old.paddle_subscription_id;
         new.subscription_status = old.subscription_status;
+        new.daily_analyses_count = old.daily_analyses_count;
+        new.daily_analyses_date = old.daily_analyses_date;
     end if;
     return new;
 end;
 $$;
 
 -- Runs SECOND (02): permanently enforces super_admin privileges for the owner account.
+-- On UPDATE checks OLD.email (never NEW.email) so no user can self-promote by changing email.
 create or replace function public.auto_promote_super_admin()
 returns trigger
 language plpgsql
 as $$
 begin
-    if lower(coalesce(new.email, '')) = 'mukituislamnishat@gmail.com' then
+    if (TG_OP = 'INSERT' and lower(coalesce(new.email, '')) = 'mukituislamnishat@gmail.com')
+       or (TG_OP = 'UPDATE' and lower(coalesce(old.email, '')) = 'mukituislamnishat@gmail.com') then
         new.role = 'super_admin';
         new.is_pro = true;
         new.is_suspended = false;

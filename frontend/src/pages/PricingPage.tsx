@@ -25,7 +25,7 @@ const PADDLE_ENV =
   import.meta.env.VITE_PADDLE_ENV === 'sandbox' ? 'sandbox' : 'production';
 
 const FREE_FEATURES = [
-  'Live US equity screener (50 liquid stocks)',
+  'Live US equity screener (100 liquid stocks)',
   'Interactive Price & Moving Average charts',
   'Classic Support/Resistance & Pivot levels',
   '3 full quantitative stock analyses per day',

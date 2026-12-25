@@ -96,6 +96,11 @@ _STOCK_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _CACHE_TTL_SECONDS = 300  # 5 minutes
 _AI_BRIEF_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _AI_BRIEF_TTL_SECONDS = 900  # 15 minutes
+_AI_BRIEF_RATE_LIMIT: dict[str, list[float]] = {}
+_AI_BRIEF_MAX_RL_KEYS = 2000
+_PROCESSED_PADDLE_EVENTS: dict[str, float] = {}
+_PROCESSED_PADDLE_TTL_SECONDS = 7 * 24 * 3600  # 7 days
+_PROCESSED_PADDLE_MAX_ENTRIES = 2000
 _ADMIN_JWT_CACHE: dict[str, tuple[float, tuple[str, str, str]]] = {}
 _ADMIN_JWT_TTL_SECONDS = 60  # 60 seconds
 _ADMIN_JWT_MAX_ENTRIES = 100
@@ -254,11 +259,13 @@ class SettingUpsertRequest(BaseModel):
 
 
 class QuotaConsumeRequest(BaseModel):
-    user_id: str = Field(..., min_length=10)
+    # user_id is derived strictly from the verified Supabase Bearer JWT
+    user_id: str | None = None
 
 
 class WatchlistToggleRequest(BaseModel):
-    user_id: str = Field(..., min_length=10)
+    # user_id is derived strictly from the verified Supabase Bearer JWT
+    user_id: str | None = None
     ticker: str = Field(..., min_length=1, max_length=10)
 
 
@@ -520,10 +527,14 @@ def _build_live_stock_analysis(ticker: str, period: str = "1y") -> dict[str, Any
 
 
 def _verify_paddle_signature(raw_body: bytes, signature_header: str | None, secret: str) -> bool:
-    """Verify Paddle Billing v2 webhook signature (`ts=...;h1=...`)."""
+    """Verify Paddle Billing v2 webhook signature (`ts=...;h1=...`).
+
+    Fails closed when `PADDLE_WEBHOOK_SECRET` is missing so unauthenticated
+    callers cannot forge billing events in production.
+    """
     if not secret:
-        # Skeleton mode when secret is not yet configured
-        return True
+        logger.error("PADDLE_WEBHOOK_SECRET is not configured; rejecting webhook (fail-closed).")
+        return False
     if not signature_header:
         return False
 
@@ -541,6 +552,39 @@ def _verify_paddle_signature(raw_body: bytes, signature_header: str | None, secr
     signed_payload = f"{ts}:".encode("utf-8") + raw_body
     expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, h1)
+
+
+def _extract_client_ip(request: Request) -> str:
+    """Return caller IP (honoring first proxy hop in X-Forwarded-For)."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        first_hop = forwarded.split(",", 1)[0].strip()
+        if first_hop:
+            return first_hop
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _check_rate_limit(bucket_key: str, max_requests: int, window_seconds: int = 60) -> None:
+    """In-memory sliding-window rate limiter; raises HTTP 429 when exceeded."""
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    timestamps = [t for t in _AI_BRIEF_RATE_LIMIT.get(bucket_key, []) if t > cutoff]
+    if len(timestamps) >= max_requests:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Rate limit exceeded ({max_requests} requests per {window_seconds}s). Please wait and try again.",
+        )
+    timestamps.append(now)
+    if len(_AI_BRIEF_RATE_LIMIT) >= _AI_BRIEF_MAX_RL_KEYS and bucket_key not in _AI_BRIEF_RATE_LIMIT:
+        stale_keys = [k for k, v in _AI_BRIEF_RATE_LIMIT.items() if not v or v[-1] <= cutoff]
+        for k in stale_keys[:200]:
+            _AI_BRIEF_RATE_LIMIT.pop(k, None)
+        if len(_AI_BRIEF_RATE_LIMIT) >= _AI_BRIEF_MAX_RL_KEYS:
+            oldest_key = min(_AI_BRIEF_RATE_LIMIT, key=lambda k: _AI_BRIEF_RATE_LIMIT[k][-1])
+            _AI_BRIEF_RATE_LIMIT.pop(oldest_key, None)
+    _AI_BRIEF_RATE_LIMIT[bucket_key] = timestamps
 
 
 # ---------------------------------------------------------------------------
@@ -589,7 +633,7 @@ async def list_stocks(
         "confluence_score", "ml_bullish_prob", "change_percent", "market_cap", "ticker"
     ] = Query(default="confluence_score"),
     order: Literal["asc", "desc"] = Query(default="desc"),
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(default=150, ge=1, le=200),
 ) -> dict[str, Any]:
     """List analyzed stocks from Supabase with filtering, search, and sorting."""
     rows: list[dict[str, Any]] = []
@@ -868,11 +912,13 @@ async def get_public_settings() -> dict[str, Any]:
 
 
 @app.post("/api/quota/consume", tags=["System"])
-async def consume_daily_analysis_quota(payload: QuotaConsumeRequest) -> dict[str, Any]:
-    """Atomically check and increment a logged-in free user's daily analysis quota."""
-    admin_client = _get_supabase_client(admin=True)
-    if admin_client is None or not SUPABASE_SERVICE_ROLE_KEY:
-        return {"persisted": False, "allowed": True, "reason": "service_role_not_configured"}
+async def consume_daily_analysis_quota(
+    payload: QuotaConsumeRequest | None = None,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict[str, Any]:
+    """Atomically check and increment the authenticated user's daily analysis quota."""
+    _ = payload  # user_id in request body is intentionally ignored (anti-IDOR)
+    admin_client, auth_user_id, auth_email = _verify_authenticated_user(authorization)
 
     # Read configured free daily limit
     limit = 3
@@ -888,8 +934,8 @@ async def consume_daily_analysis_quota(payload: QuotaConsumeRequest) -> dict[str
     except Exception:
         pass
 
-    profile = _fetch_target_profile(admin_client, payload.user_id)
-    email = profile.get("email")
+    profile = _fetch_target_profile(admin_client, auth_user_id)
+    email = profile.get("email") or auth_email
     role = profile.get("role") or "user"
     if _is_owner_email(email) or role in {"admin", "super_admin"}:
         return {"persisted": True, "allowed": True, "unlimited": True, "count": 0, "limit": limit}
@@ -927,7 +973,7 @@ async def consume_daily_analysis_quota(payload: QuotaConsumeRequest) -> dict[str
             "daily_analyses_date": today_str,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-    ).eq("id", payload.user_id).execute()
+    ).eq("id", auth_user_id).execute()
 
     return {
         "persisted": True,
@@ -1566,6 +1612,20 @@ async def paddle_webhook(
             detail=f"Malformed JSON webhook body: {exc}",
         ) from exc
 
+    event_id = str(event.get("event_id") or "").strip()
+    now_mono = time.monotonic()
+    if event_id:
+        seen_at = _PROCESSED_PADDLE_EVENTS.get(event_id)
+        if seen_at is not None and (now_mono - seen_at) < _PROCESSED_PADDLE_TTL_SECONDS:
+            logger.info("Skipping duplicate Paddle webhook event_id=%s.", event_id)
+            return {
+                "received": True,
+                "duplicate": True,
+                "event_id": event_id,
+                "signature_verified": True,
+                "profile_updated": False,
+            }
+
     event_type = str(event.get("event_type", "")).strip()
     data = event.get("data") or {}
     custom_data = data.get("custom_data") or {}
@@ -1711,8 +1771,21 @@ async def paddle_webhook(
                 event_type,
             )
 
+    if event_id:
+        if len(_PROCESSED_PADDLE_EVENTS) >= _PROCESSED_PADDLE_MAX_ENTRIES:
+            cutoff = now_mono - _PROCESSED_PADDLE_TTL_SECONDS
+            expired = [k for k, ts in _PROCESSED_PADDLE_EVENTS.items() if ts <= cutoff]
+            for k in expired[:200]:
+                _PROCESSED_PADDLE_EVENTS.pop(k, None)
+            if len(_PROCESSED_PADDLE_EVENTS) >= _PROCESSED_PADDLE_MAX_ENTRIES:
+                oldest_ev = min(_PROCESSED_PADDLE_EVENTS, key=lambda k: _PROCESSED_PADDLE_EVENTS[k])
+                _PROCESSED_PADDLE_EVENTS.pop(oldest_ev, None)
+        _PROCESSED_PADDLE_EVENTS[event_id] = now_mono
+
     return {
         "received": True,
+        "duplicate": False,
+        "event_id": event_id or None,
         "event_type": event_type,
         "signature_verified": bool(PADDLE_WEBHOOK_SECRET),
         "profile_updated": updated,
@@ -1917,26 +1990,24 @@ async def toggle_subscription_auto_renew(
 
 
 @app.post("/api/watchlist/toggle", tags=["Market Intelligence"])
-async def toggle_watchlist_item(payload: WatchlistToggleRequest) -> dict[str, Any]:
-    """Toggle a ticker inside public.watchlists, auto-upserting public.stocks if missing."""
+async def toggle_watchlist_item(
+    payload: WatchlistToggleRequest,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict[str, Any]:
+    """Toggle a ticker inside the authenticated user's watchlist, auto-upserting public.stocks if missing."""
+    admin_client, auth_user_id, _ = _verify_authenticated_user(authorization)
     ticker = _normalize_ticker(payload.ticker)
-    admin_client = _get_supabase_client(admin=True)
-    if admin_client is None or not SUPABASE_SERVICE_ROLE_KEY:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="SUPABASE_SERVICE_ROLE_KEY is required for watchlist auto-sync.",
-        )
 
     try:
         existing = (
             admin_client.table("watchlists")
             .select("id")
-            .eq("user_id", payload.user_id)
+            .eq("user_id", auth_user_id)
             .eq("ticker", ticker)
             .execute()
         )
         if existing.data:
-            admin_client.table("watchlists").delete().eq("user_id", payload.user_id).eq(
+            admin_client.table("watchlists").delete().eq("user_id", auth_user_id).eq(
                 "ticker", ticker
             ).execute()
             return {
@@ -1977,7 +2048,7 @@ async def toggle_watchlist_item(payload: WatchlistToggleRequest) -> dict[str, An
             logger.info("Auto-upserted missing ticker %s into public.stocks for watchlist.", ticker)
 
         admin_client.table("watchlists").insert(
-            {"user_id": payload.user_id, "ticker": ticker}
+            {"user_id": auth_user_id, "ticker": ticker}
         ).execute()
         return {
             "saved": True,
@@ -2055,10 +2126,66 @@ def _build_deterministic_ai_fallback(analysis: dict[str, Any]) -> dict[str, Any]
 @app.post("/api/stock/{ticker}/ai-brief", tags=["AI Intelligence"])
 async def generate_stock_ai_brief(
     ticker: str,
+    request: Request,
     refresh: bool = Query(default=False, description="Bypass 15-minute AI brief cache"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
-    """Generate a real-time structured institutional verdict using Groq AI."""
+    """Generate a real-time structured institutional verdict using Groq AI (rate-limited)."""
     normalized = _normalize_ticker(ticker)
+    client_ip = _extract_client_ip(request)
+    _check_rate_limit(f"ai:ip:{client_ip}", max_requests=12, window_seconds=60)
+
+    # Require authenticated active entitlement (Pro, Admin, or Free within quota) to bypass cache
+    if refresh:
+        admin_client, auth_user_id, auth_email = _verify_authenticated_user(authorization)
+        _check_rate_limit(f"ai:refresh:{auth_user_id}", max_requests=5, window_seconds=60)
+        profile = _fetch_target_profile(admin_client, auth_user_id)
+        if profile.get("is_suspended"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Account suspended.",
+            )
+        role = profile.get("role") or "user"
+        is_privileged = _is_owner_email(profile.get("email") or auth_email) or role in {"admin", "super_admin"}
+        if not is_privileged:
+            is_pro = bool(profile.get("is_pro"))
+            exp_raw = profile.get("pro_expires_at")
+            if is_pro and exp_raw:
+                try:
+                    exp_dt = datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
+                    if exp_dt < datetime.now(timezone.utc):
+                        is_pro = False
+                except ValueError:
+                    pass
+            if not is_pro:
+                limit = 3
+                try:
+                    s_resp = (
+                        admin_client.table("platform_settings")
+                        .select("value")
+                        .eq("key", "free_daily_analysis_limit")
+                        .execute()
+                    )
+                    if s_resp.data:
+                        limit = max(0, int(str(s_resp.data[0]["value"]).strip()))
+                except Exception:
+                    pass
+                today_str = date.today().isoformat()
+                last_date = str(profile.get("daily_analyses_date") or "")
+                used = int(profile.get("daily_analyses_count") or 0) if last_date == today_str else 0
+                if used > limit:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Daily free quota exceeded. Upgrade to AlphaDesk Pro for live AI refreshes.",
+                    )
+    elif authorization and authorization.lower().startswith("bearer "):
+        # Also apply a lightweight per-user bucket when signed in
+        _check_rate_limit(
+            f"ai:tok:{hashlib.sha256(authorization.encode('utf-8')).hexdigest()[:16]}",
+            max_requests=12,
+            window_seconds=60,
+        )
+
     now = time.monotonic()
 
     if not refresh and normalized in _AI_BRIEF_CACHE:

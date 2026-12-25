@@ -1,5 +1,5 @@
 /**
- * Generates /frontend/public/sitemap.xml with static pages and all 50 US stock URLs.
+ * Generates /frontend/public/sitemap.xml with static pages and all 100 US stock URLs.
  * Reads VITE_APP_URL from process.env or frontend/.env (defaults to https://alpha.mukisoft.tech).
  */
 import fs from 'node:fs';
@@ -14,10 +14,15 @@ const OUTPUT_PATH = path.join(FRONTEND_DIR, 'public', 'sitemap.xml');
 
 const TICKERS = [
   'AAPL', 'MSFT', 'NVDA', 'AVGO', 'AMD', 'ORCL', 'CRM', 'ADBE', 'QCOM', 'TXN',
-  'MU', 'INTC', 'NOW', 'PANW', 'CRWD', 'PLTR', 'GOOGL', 'META', 'NFLX', 'DIS',
-  'TMUS', 'AMZN', 'TSLA', 'HD', 'MCD', 'NKE', 'SBUX', 'BKNG', 'JPM', 'BRK-B',
-  'V', 'MA', 'BAC', 'GS', 'MS', 'WFC', 'LLY', 'UNH', 'JNJ', 'ABBV',
-  'MRK', 'PFE', 'XOM', 'CVX', 'COP', 'CAT', 'BA', 'GE', 'WMT', 'COST',
+  'MU', 'INTC', 'NOW', 'PANW', 'CRWD', 'PLTR', 'IBM', 'CSCO', 'INTU', 'AMAT',
+  'LRCX', 'KLAC', 'SNPS', 'CDNS', 'ADI', 'MRVL', 'FTNT', 'SNOW', 'SHOP', 'NET',
+  'GOOGL', 'META', 'NFLX', 'DIS', 'TMUS', 'VZ', 'T', 'CMCSA', 'SPOT', 'AMZN',
+  'TSLA', 'HD', 'MCD', 'NKE', 'SBUX', 'BKNG', 'LOW', 'TJX', 'ABNB', 'UBER',
+  'CMG', 'MAR', 'JPM', 'BRK-B', 'V', 'MA', 'BAC', 'GS', 'MS', 'WFC',
+  'C', 'BLK', 'SCHW', 'AXP', 'PYPL', 'SPGI', 'COIN', 'LLY', 'UNH', 'JNJ',
+  'ABBV', 'MRK', 'PFE', 'TMO', 'ABT', 'DHR', 'ISRG', 'AMGN', 'GILD', 'VRTX',
+  'XOM', 'CVX', 'COP', 'SLB', 'EOG', 'OXY', 'CAT', 'BA', 'GE', 'HON',
+  'UNP', 'RTX', 'LMT', 'DE', 'WMT', 'COST', 'PG', 'KO', 'PEP', 'PM',
 ];
 
 function readAppUrl() {

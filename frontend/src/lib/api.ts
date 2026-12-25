@@ -110,13 +110,12 @@ export async function getStockDetail(
 }
 
 export async function toggleWatchlistRemote(
-  userId: string,
   ticker: string,
 ): Promise<{ saved: boolean; ticker: string; message: string }> {
   const response = await fetch(`${API_BASE_URL}/api/watchlist/toggle`, {
     method: 'POST',
-    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ user_id: userId, ticker }),
+    headers: await buildAdminHeaders(true),
+    body: JSON.stringify({ ticker }),
   });
   if (!response.ok) throw await parseError(response, 'Failed to update watchlist');
   return (await response.json()) as { saved: boolean; ticker: string; message: string };
@@ -128,9 +127,15 @@ export async function getStockAiBrief(
 ): Promise<AiBriefResponse> {
   const normalized = encodeURIComponent(ticker.trim().toUpperCase().replace('.', '-'));
   const qs = refresh ? '?refresh=true' : '';
+  const headers = new Headers({ Accept: 'application/json' });
+  if (supabase) {
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+  }
   const response = await fetch(`${API_BASE_URL}/api/stock/${normalized}/ai-brief${qs}`, {
     method: 'POST',
-    headers: { Accept: 'application/json' },
+    headers,
   });
   if (!response.ok) throw await parseError(response, 'Failed to generate AI brief');
   return (await response.json()) as AiBriefResponse;
@@ -146,7 +151,7 @@ export async function getPublicSettings(): Promise<Record<string, string>> {
   return body.settings ?? {};
 }
 
-export async function consumeQuotaRemote(userId: string): Promise<{
+export async function consumeQuotaRemote(): Promise<{
   persisted: boolean;
   allowed: boolean;
   unlimited?: boolean;
@@ -155,8 +160,8 @@ export async function consumeQuotaRemote(userId: string): Promise<{
 }> {
   const response = await fetch(`${API_BASE_URL}/api/quota/consume`, {
     method: 'POST',
-    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ user_id: userId }),
+    headers: await buildAdminHeaders(true),
+    body: JSON.stringify({}),
   });
   if (!response.ok) throw await parseError(response, 'Quota update failed');
   return (await response.json()) as {
