@@ -101,7 +101,7 @@ function AppShell() {
   }, []);
 
   return (
-    <div className="flex min-h-screen flex-col bg-canvas text-ink">
+    <div className="flex min-h-screen flex-col overflow-x-hidden bg-canvas text-ink">
       <Navbar stocks={stocks} />
 
       <main className="flex-1">

@@ -303,7 +303,7 @@ export function StockDetailPage({ health }: StockDetailPageProps) {
         <meta name="twitter:description" content={seoDescription} />
       </Helmet>
 
-      <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+      <div className="mx-auto max-w-7xl px-4 pb-10 pt-6 sm:px-6 sm:pt-8 lg:px-8">
         {/* Loading Skeleton */}
         {loading && (
           <div className="animate-pulse space-y-6">
@@ -407,7 +407,7 @@ export function StockDetailPage({ health }: StockDetailPageProps) {
                   </p>
 
                   {/* Action Buttons */}
-                  <div className="mt-4 flex flex-wrap items-center gap-2.5">
+                  <div className="mt-4 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={watchlistBusy}

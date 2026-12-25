@@ -357,28 +357,90 @@ def _build_live_stock_analysis(ticker: str, period: str = "1y") -> dict[str, Any
     )
 
     # Chart OHLCV series + key overlay indicators
-    chart_df = ind_df.tail(display_bars)
     series: list[dict[str, Any]] = []
-    for idx, row in chart_df.iterrows():
-        date_str = pd.Timestamp(idx).strftime("%Y-%m-%d")
-        series.append(
-            {
-                "date": date_str,
-                "open": _safe_num(row["Open"], 4),
-                "high": _safe_num(row["High"], 4),
-                "low": _safe_num(row["Low"], 4),
-                "close": _safe_num(row["Close"], 4),
-                "volume": int(round(float(row["Volume"]))) if math.isfinite(float(row["Volume"])) else 0,
-                "ema_20": _safe_num(row.get("ema_20"), 4),
-                "ema_50": _safe_num(row.get("ema_50"), 4),
-                "sma_200": _safe_num(row.get("sma_200"), 4),
-                "bb_upper": _safe_num(row.get("bb_upper"), 4),
-                "bb_lower": _safe_num(row.get("bb_lower"), 4),
-                "rsi_14": _safe_num(row.get("rsi_14"), 2),
-                "macd": _safe_num(row.get("macd"), 4),
-                "macd_signal": _safe_num(row.get("macd_signal"), 4),
-            }
-        )
+    if period == "1d":
+        intraday_df: pd.DataFrame | None = None
+        try:
+            intraday_df = yf_ticker.history(period="1d", interval="5m", auto_adjust=True)
+            if intraday_df is None or intraday_df.empty:
+                # Market closed / weekend / holiday -> grab latest completed session from 5d
+                five_d = yf_ticker.history(period="5d", interval="5m", auto_adjust=True)
+                if five_d is not None and not five_d.empty:
+                    dates_only = pd.to_datetime(five_d.index).date
+                    latest_day = max(dates_only)
+                    intraday_df = five_d[dates_only == latest_day].copy()
+        except Exception as exc:
+            logger.warning("Intraday 1D fetch failed for %s (%s); falling back to latest daily bar.", ticker, exc)
+            intraday_df = None
+
+        if intraday_df is not None and not intraday_df.empty:
+            intra_close = pd.to_numeric(intraday_df["Close"], errors="coerce")
+            intra_ema20 = intra_close.ewm(span=20, min_periods=1, adjust=False).mean()
+            intra_ema50 = intra_close.ewm(span=50, min_periods=1, adjust=False).mean()
+            for pos, (idx, row) in enumerate(intraday_df.iterrows()):
+                ts = pd.Timestamp(idx)
+                date_str = ts.strftime("%Y-%m-%d %H:%M")
+                series.append(
+                    {
+                        "date": date_str,
+                        "open": _safe_num(row["Open"], 4),
+                        "high": _safe_num(row["High"], 4),
+                        "low": _safe_num(row["Low"], 4),
+                        "close": _safe_num(row["Close"], 4),
+                        "volume": int(round(float(row["Volume"]))) if math.isfinite(float(row["Volume"])) else 0,
+                        "ema_20": _safe_num(intra_ema20.iloc[pos], 4),
+                        "ema_50": _safe_num(intra_ema50.iloc[pos], 4),
+                        "sma_200": None,
+                        "bb_upper": None,
+                        "bb_lower": None,
+                        "rsi_14": None,
+                        "macd": None,
+                        "macd_signal": None,
+                    }
+                )
+        else:
+            # Final fallback: most recent daily candle(s)
+            for idx, row in ind_df.tail(2).iterrows():
+                series.append(
+                    {
+                        "date": pd.Timestamp(idx).strftime("%Y-%m-%d"),
+                        "open": _safe_num(row["Open"], 4),
+                        "high": _safe_num(row["High"], 4),
+                        "low": _safe_num(row["Low"], 4),
+                        "close": _safe_num(row["Close"], 4),
+                        "volume": int(round(float(row["Volume"]))) if math.isfinite(float(row["Volume"])) else 0,
+                        "ema_20": _safe_num(row.get("ema_20"), 4),
+                        "ema_50": _safe_num(row.get("ema_50"), 4),
+                        "sma_200": _safe_num(row.get("sma_200"), 4),
+                        "bb_upper": _safe_num(row.get("bb_upper"), 4),
+                        "bb_lower": _safe_num(row.get("bb_lower"), 4),
+                        "rsi_14": _safe_num(row.get("rsi_14"), 2),
+                        "macd": _safe_num(row.get("macd"), 4),
+                        "macd_signal": _safe_num(row.get("macd_signal"), 4),
+                    }
+                )
+    else:
+        chart_df = ind_df.tail(display_bars)
+        for idx, row in chart_df.iterrows():
+            date_str = pd.Timestamp(idx).strftime("%Y-%m-%d")
+            series.append(
+                {
+                    "date": date_str,
+                    "open": _safe_num(row["Open"], 4),
+                    "high": _safe_num(row["High"], 4),
+                    "low": _safe_num(row["Low"], 4),
+                    "close": _safe_num(row["Close"], 4),
+                    "volume": int(round(float(row["Volume"]))) if math.isfinite(float(row["Volume"])) else 0,
+                    "ema_20": _safe_num(row.get("ema_20"), 4),
+                    "ema_50": _safe_num(row.get("ema_50"), 4),
+                    "sma_200": _safe_num(row.get("sma_200"), 4),
+                    "bb_upper": _safe_num(row.get("bb_upper"), 4),
+                    "bb_lower": _safe_num(row.get("bb_lower"), 4),
+                    "rsi_14": _safe_num(row.get("rsi_14"), 2),
+                    "macd": _safe_num(row.get("macd"), 4),
+                    "macd_signal": _safe_num(row.get("macd_signal"), 4),
+                }
+            )
 
     return {
         "ticker": ticker,
@@ -546,7 +608,7 @@ async def list_stocks(
 @app.get("/api/stock/{ticker}", tags=["Market Intelligence"])
 async def get_stock_detail(
     ticker: str,
-    period: Literal["1mo", "3mo", "6mo", "1y", "2y"] = Query(default="1y"),
+    period: Literal["1d", "1mo", "3mo", "6mo", "1y", "2y"] = Query(default="1y"),
     refresh: bool = Query(default=False, description="Bypass 5-minute cache"),
 ) -> dict[str, Any]:
     """Return full live quantitative analysis for a single US stock ticker."""

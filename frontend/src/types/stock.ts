@@ -11,7 +11,7 @@ export type StockSortField =
 
 export type SortOrder = 'asc' | 'desc';
 
-export type ChartPeriod = '1mo' | '3mo' | '6mo' | '1y' | '2y';
+export type ChartPeriod = '1d' | '1mo' | '3mo' | '6mo' | '1y' | '2y';
 
 export interface ConfluenceBreakdown {
   trend: number;

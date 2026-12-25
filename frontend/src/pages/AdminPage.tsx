@@ -467,21 +467,21 @@ export function AdminPage({ health }: AdminPageProps) {
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="relative">
+          <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
+            <div className="relative w-full sm:w-52">
               <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
               <input
                 type="password"
                 value={adminKey}
                 onChange={(e) => setAdminKey(e.target.value)}
                 placeholder="X-Admin-Key (if set)"
-                className="h-9 w-52 rounded-lg border border-slate-200 bg-slate-50/60 pl-8 pr-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/15"
+                className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50/60 pl-8 pr-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/15"
               />
             </div>
             <button
               type="button"
               onClick={() => void loadAll()}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 sm:w-auto"
             >
               <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
               Reload
@@ -613,8 +613,8 @@ export function AdminPage({ health }: AdminPageProps) {
               </div>
             </div>
 
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[960px] border-collapse text-left text-xs">
+            <div className="w-full overflow-x-auto -mx-2 px-2">
+              <table className="w-full min-w-[820px] border-collapse text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-100 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                     <th className="py-3 pl-6 pr-3">User</th>
@@ -822,8 +822,8 @@ export function AdminPage({ health }: AdminPageProps) {
             </form>
 
             <div className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-card">
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[680px] border-collapse text-left text-xs">
+              <div className="w-full overflow-x-auto -mx-2 px-2">
+                <table className="w-full min-w-[600px] border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-100 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                       <th className="py-3 pl-6 pr-3">Code</th>
@@ -959,8 +959,8 @@ export function AdminPage({ health }: AdminPageProps) {
             </form>
 
             <div className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-card">
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[640px] border-collapse text-left text-xs">
+              <div className="w-full overflow-x-auto -mx-2 px-2">
+                <table className="w-full min-w-[600px] border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-100 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                       <th className="py-3 pl-6 pr-3">Key</th>
@@ -1047,8 +1047,8 @@ export function AdminPage({ health }: AdminPageProps) {
               </button>
             </div>
 
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[680px] border-collapse text-left text-xs">
+            <div className="w-full overflow-x-auto -mx-2 px-2">
+              <table className="w-full min-w-[620px] border-collapse text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-100 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                     <th className="py-3 pl-6 pr-3">Model</th>

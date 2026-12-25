@@ -23,6 +23,7 @@ interface PriceChartCardProps {
 }
 
 const PERIODS: Array<{ value: ChartPeriod; label: string }> = [
+  { value: '1d', label: '1D' },
   { value: '1mo', label: '1M' },
   { value: '3mo', label: '3M' },
   { value: '6mo', label: '6M' },
@@ -49,12 +50,20 @@ function CustomTooltip({
   const point = payload[0]?.payload;
   if (!point) return null;
 
+  const isIntraday = Boolean(label && (label.includes(' ') || label.includes('T')));
   const formattedDate = label
-    ? new Date(`${label}T00:00:00`).toLocaleDateString('en-US', {
-        month: 'short',
-        day: 'numeric',
-        year: 'numeric',
-      })
+    ? isIntraday
+      ? new Date(label.replace(' ', 'T')).toLocaleString('en-US', {
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      : new Date(`${label}T00:00:00`).toLocaleDateString('en-US', {
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+        })
     : '';
 
   return (
@@ -138,6 +147,14 @@ export function PriceChartCard({
 
   const formatTickDate = (raw: string) => {
     if (!raw) return '';
+    if (period === '1d' || raw.includes(' ') || raw.includes('T')) {
+      const normalized = raw.replace(' ', 'T');
+      const d = new Date(normalized);
+      if (!Number.isNaN(d.getTime())) {
+        return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
+      }
+      return raw.slice(11, 16) || raw;
+    }
     const d = new Date(`${raw}T00:00:00`);
     if (period === '1mo' || period === '3mo') {
       return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
@@ -198,7 +215,7 @@ export function PriceChartCard({
 
         {/* Timeframe Toggle */}
         <div
-          className="inline-flex self-start rounded-lg border border-slate-200 bg-slate-50 p-0.5 sm:self-auto"
+          className="inline-flex max-w-full flex-wrap self-start rounded-lg border border-slate-200 bg-slate-50 p-0.5 sm:self-auto"
           role="tablist"
           aria-label="Chart timeframe"
         >

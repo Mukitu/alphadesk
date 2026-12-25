@@ -129,7 +129,7 @@ export function ExportReportMenu({
       </button>
 
       {open && (
-        <div className="absolute right-0 top-[42px] z-30 w-60 overflow-hidden rounded-xl border border-slate-200 bg-white p-1.5 shadow-elevated">
+        <div className="absolute left-0 top-[42px] z-50 w-[min(92vw,260px)] overflow-hidden rounded-xl border border-slate-200 bg-white p-1.5 shadow-elevated sm:left-auto sm:right-0">
           <button
             type="button"
             onClick={() => void handleExportPng()}
