@@ -600,7 +600,7 @@ export const ShareableReportCard = forwardRef<HTMLDivElement, ShareableReportCar
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
             <span style={{ fontSize: '10px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.1em', color: '#4F46E5' }}>
-              {aiBrief?.source === 'groq' ? 'Groq AI Executive Verdict' : 'Executive Quantitative Summary'}
+              {aiBrief ? 'ALPHADESK AI EXECUTIVE VERDICT' : 'EXECUTIVE QUANTITATIVE SUMMARY'}
             </span>
             <span
               style={{

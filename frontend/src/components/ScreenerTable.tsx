@@ -15,6 +15,7 @@ import { MiniSparkline } from './MiniSparkline';
 import { ScoreBar } from './ScoreBar';
 import { SignalBadge } from './SignalBadge';
 import { useAuth } from '../context/AuthContext';
+import { useProPrice } from '../hooks/useProPrice';
 import {
   cn,
   formatMarketCap,
@@ -55,6 +56,7 @@ export function ScreenerTable({
 }: ScreenerTableProps) {
   const navigate = useNavigate();
   const { isPro, isAdmin } = useAuth();
+  const { priceLabel } = useProPrice();
   const hasUnlimitedAccess = isPro || isAdmin;
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -421,7 +423,7 @@ export function ScreenerTable({
                 <code className="rounded bg-white px-1.5 py-0.5 font-mono text-[11px] text-indigo-700 ring-1 ring-indigo-100">
                   python -m backend.ml.sync_to_supabase
                 </code>{' '}
-                to populate live prices, Confluence Scores, and XGBoost probabilities.
+                to populate live prices, Confluence Scores, and ML breakout probabilities.
               </p>
             </div>
           )}
@@ -566,15 +568,15 @@ export function ScreenerTable({
               </p>
               <p className="text-xs text-slate-600">
                 Free preview shows the top {FREE_PREVIEW_ROWS} results. Unlock all{' '}
-                {lockedStocks.length} remaining stocks, ML breakout probabilities, Groq
-                AI verdicts, and risk sizing.
+                {lockedStocks.length} remaining stocks, ML breakout probabilities, Quant AI
+                verdicts, and risk sizing.
               </p>
               <Link
                 to="/pricing"
                 className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-5 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-700"
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                Unlock All Signals — $19/mo
+                {priceLabel ? `Unlock All Signals — $${priceLabel}/mo` : 'Unlock All Signals'}
                 <ArrowRight className="h-3.5 w-3.5" />
               </Link>
             </div>

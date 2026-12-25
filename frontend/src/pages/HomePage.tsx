@@ -28,9 +28,9 @@ const PILLARS = [
   },
   {
     icon: Sparkles,
-    title: 'XGBoost Breakout Probability',
+    title: 'AlphaDesk ML Breakout Probability',
     description:
-      'Leak-free TimeSeriesSplit classifier trained on 5 years of daily OHLCV to estimate 5-trading-day +3% breakout probability.',
+      'Leak-free TimeSeriesSplit ensemble trained on 5 years of daily OHLCV to estimate 5-trading-day +3% breakout probability.',
   },
   {
     icon: ShieldCheck,
@@ -58,7 +58,7 @@ export function HomePage({
         <title>AlphaDesk — Analyze Any US Stock with Quant AI</title>
         <meta
           name="description"
-          content="Institutional-grade quantitative stock intelligence for top liquid US equities. Real-time confluence scoring, XGBoost breakout probabilities, and clean Screener analytics."
+          content="Institutional-grade quantitative stock intelligence for top liquid US equities. Real-time confluence scoring, AlphaDesk ML breakout probabilities, and clean Screener analytics."
         />
         <link rel="canonical" href={appUrl} />
       </Helmet>
@@ -77,7 +77,7 @@ export function HomePage({
         <div className="relative mx-auto max-w-4xl px-4 pb-16 pt-14 text-center sm:px-6 sm:pb-20 sm:pt-20 lg:px-8">
           <div className="inline-flex items-center gap-2 rounded-full border border-indigo-200/80 bg-indigo-50/80 px-3.5 py-1 text-xs font-medium text-indigo-700 shadow-sm">
             <Zap className="h-3.5 w-3.5" />
-            <span>AlphaDesk Quant Engine · 50 Liquid US Equities</span>
+            <span>AlphaDesk Quant Engine · {stocks.length} Liquid US Equities</span>
           </div>
 
           <h1 className="mt-6 font-display text-4xl font-extrabold tracking-tight text-slate-900 sm:text-5xl lg:text-[56px] lg:leading-[1.08]">
@@ -89,7 +89,7 @@ export function HomePage({
 
           <p className="mx-auto mt-5 max-w-2xl text-base leading-relaxed text-slate-600 sm:text-lg">
             Institutional-grade equity research without terminal clutter. Combine
-            20 technical indicators, deterministic confluence scoring, and XGBoost
+            20 technical indicators, deterministic confluence scoring, and AlphaDesk ML
             5-day breakout probabilities in seconds.
           </p>
 

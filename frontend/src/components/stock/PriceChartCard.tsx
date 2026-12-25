@@ -10,6 +10,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { CandlestickChart, LineChart as LineChartIcon } from 'lucide-react';
 import { cn, formatPrice, formatVolume } from '../../lib/format';
 import type { ChartPeriod, OHLCVPoint } from '../../types/stock';
 
@@ -22,6 +23,12 @@ interface PriceChartCardProps {
   isPositive: boolean;
 }
 
+type ChartMode = 'candles' | 'line';
+
+interface CandleDatum extends OHLCVPoint {
+  candleRange: [number, number] | null;
+}
+
 const PERIODS: Array<{ value: ChartPeriod; label: string }> = [
   { value: '1d', label: '1D' },
   { value: '1mo', label: '1M' },
@@ -32,9 +39,96 @@ const PERIODS: Array<{ value: ChartPeriod; label: string }> = [
 ];
 
 interface TooltipPayloadItem {
-  dataKey?: string;
-  value?: number | null;
-  payload?: OHLCVPoint;
+  payload?: CandleDatum;
+}
+
+interface CandleShapeProps {
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  payload?: CandleDatum;
+}
+
+/**
+ * Custom Recharts shape rendering an institutional OHLC candlestick
+ * scaled proportionally inside the bar's [low, high] bounding box.
+ */
+function CandlestickShape({
+  x = 0,
+  y = 0,
+  width = 0,
+  height = 0,
+  payload,
+}: CandleShapeProps) {
+  if (!payload) return null;
+  const open = payload.open;
+  const high = payload.high;
+  const low = payload.low;
+  const close = payload.close;
+  if (
+    open === null ||
+    high === null ||
+    low === null ||
+    close === null ||
+    !Number.isFinite(open) ||
+    !Number.isFinite(high) ||
+    !Number.isFinite(low) ||
+    !Number.isFinite(close)
+  ) {
+    return null;
+  }
+
+  const bullish = close >= open;
+  const color = bullish ? '#10b981' : '#ef4444';
+  const range = high - low;
+  const centerX = x + width / 2;
+  const bodyWidth = Math.max(2, Math.min(width * 0.72, 10));
+  const bodyX = centerX - bodyWidth / 2;
+
+  if (range <= 0 || height <= 0) {
+    return (
+      <g>
+        <line
+          x1={bodyX}
+          y1={y}
+          x2={bodyX + bodyWidth}
+          y2={y}
+          stroke={color}
+          strokeWidth={1.6}
+        />
+      </g>
+    );
+  }
+
+  const bodyTopVal = Math.max(open, close);
+  const bodyBottomVal = Math.min(open, close);
+  const bodyY = y + ((high - bodyTopVal) / range) * height;
+  const rawBodyH = ((bodyTopVal - bodyBottomVal) / range) * height;
+  const bodyH = Math.max(1.5, rawBodyH);
+
+  return (
+    <g>
+      <line
+        x1={centerX}
+        y1={y}
+        x2={centerX}
+        y2={y + height}
+        stroke={color}
+        strokeWidth={1.2}
+      />
+      <rect
+        x={bodyX}
+        y={bodyY}
+        width={bodyWidth}
+        height={bodyH}
+        rx={0.6}
+        fill={color}
+        stroke={color}
+        strokeWidth={0.5}
+      />
+    </g>
+  );
 }
 
 function CustomTooltip({
@@ -66,21 +160,53 @@ function CustomTooltip({
         })
     : '';
 
+  const isBull =
+    point.open !== null && point.close !== null ? point.close >= point.open : true;
+
   return (
-    <div className="min-w-[188px] rounded-xl border border-slate-200 bg-white/95 p-3 shadow-elevated backdrop-blur-sm">
-      <p className="border-b border-slate-100 pb-1.5 font-mono text-[11px] font-medium text-slate-500">
-        {formattedDate}
-      </p>
-      <div className="mt-2 space-y-1.5 text-xs">
-        <div className="flex items-center justify-between gap-4">
-          <span className="inline-flex items-center gap-1.5 text-slate-600">
-            <span className="h-2 w-2 rounded-full bg-slate-900" />
-            Close
+    <div className="min-w-[205px] rounded-xl border border-slate-200 bg-white/95 p-3 shadow-elevated backdrop-blur-sm">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-1.5">
+        <p className="font-mono text-[11px] font-medium text-slate-500">
+          {formattedDate}
+        </p>
+        <span
+          className={cn(
+            'rounded px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase',
+            isBull ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700',
+          )}
+        >
+          {isBull ? 'Bull' : 'Bear'}
+        </span>
+      </div>
+
+      <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-slate-500">O</span>
+          <span className="tabular-nums-mono font-medium text-slate-800">
+            {formatPrice(point.open)}
           </span>
-          <span className="tabular-nums-mono font-semibold text-slate-900">
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-slate-500">H</span>
+          <span className="tabular-nums-mono font-medium text-emerald-700">
+            {formatPrice(point.high)}
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-slate-500">L</span>
+          <span className="tabular-nums-mono font-medium text-red-600">
+            {formatPrice(point.low)}
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-slate-500">C</span>
+          <span className="tabular-nums-mono font-bold text-slate-900">
             {formatPrice(point.close)}
           </span>
         </div>
+      </div>
+
+      <div className="mt-2 space-y-1 border-t border-slate-100 pt-1.5 text-xs">
         <div className="flex items-center justify-between gap-4">
           <span className="inline-flex items-center gap-1.5 text-slate-600">
             <span className="h-0.5 w-2.5 rounded bg-indigo-600" />
@@ -99,7 +225,7 @@ function CustomTooltip({
             {formatPrice(point.ema_50)}
           </span>
         </div>
-        <div className="flex items-center justify-between gap-4 border-t border-slate-100 pt-1.5">
+        <div className="flex items-center justify-between gap-4">
           <span className="text-slate-500">Volume</span>
           <span className="tabular-nums-mono text-[11px] font-medium text-slate-600">
             {formatVolume(point.volume)}
@@ -118,15 +244,33 @@ export function PriceChartCard({
   isLoadingPeriod,
   isPositive,
 }: PriceChartCardProps) {
+  const [chartMode, setChartMode] = useState<ChartMode>('candles');
   const [showEma20, setShowEma20] = useState(true);
   const [showEma50, setShowEma50] = useState(true);
   const [showVolume, setShowVolume] = useState(true);
 
+  const chartData = useMemo<CandleDatum[]>(
+    () =>
+      ohlcv.map((p) => ({
+        ...p,
+        candleRange:
+          p.low !== null && p.high !== null && Number.isFinite(p.low) && Number.isFinite(p.high)
+            ? [p.low, p.high]
+            : null,
+      })),
+    [ohlcv],
+  );
+
   const { priceMin, priceMax, maxVol } = useMemo(() => {
     const vals: number[] = [];
     let volPeak = 0;
-    for (const p of ohlcv) {
-      if (typeof p.close === 'number') vals.push(p.close);
+    for (const p of chartData) {
+      if (chartMode === 'candles') {
+        if (typeof p.low === 'number') vals.push(p.low);
+        if (typeof p.high === 'number') vals.push(p.high);
+      } else if (typeof p.close === 'number') {
+        vals.push(p.close);
+      }
       if (showEma20 && typeof p.ema_20 === 'number') vals.push(p.ema_20);
       if (showEma50 && typeof p.ema_50 === 'number') vals.push(p.ema_50);
       if (p.volume > volPeak) volPeak = p.volume;
@@ -134,13 +278,13 @@ export function PriceChartCard({
     if (!vals.length) return { priceMin: 0, priceMax: 100, maxVol: 1 };
     const min = Math.min(...vals);
     const max = Math.max(...vals);
-    const pad = Math.max((max - min) * 0.08, 1);
+    const pad = Math.max((max - min) * 0.08, 0.5);
     return {
       priceMin: Math.max(0, Math.floor((min - pad) * 100) / 100),
       priceMax: Math.ceil((max + pad) * 100) / 100,
       maxVol: volPeak || 1,
     };
-  }, [ohlcv, showEma20, showEma50]);
+  }, [chartData, chartMode, showEma20, showEma50]);
 
   const strokeColor = isPositive ? '#059669' : '#DC2626';
   const gradId = `price-fill-${ticker.replace(/[^a-zA-Z0-9]/g, '')}`;
@@ -151,7 +295,11 @@ export function PriceChartCard({
       const normalized = raw.replace(' ', 'T');
       const d = new Date(normalized);
       if (!Number.isNaN(d.getTime())) {
-        return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
+        return d.toLocaleTimeString('en-US', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        });
       }
       return raw.slice(11, 16) || raw;
     }
@@ -165,7 +313,7 @@ export function PriceChartCard({
   return (
     <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-card sm:p-6">
       {/* Header & Controls */}
-      <div className="flex flex-col gap-3 border-b border-slate-100 pb-4 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 border-b border-slate-100 pb-4 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <h2 className="font-display text-base font-bold text-slate-900">
             Price Action & Moving Averages
@@ -213,34 +361,74 @@ export function PriceChartCard({
           </div>
         </div>
 
-        {/* Timeframe Toggle */}
-        <div
-          className="inline-flex max-w-full flex-wrap self-start rounded-lg border border-slate-200 bg-slate-50 p-0.5 sm:self-auto"
-          role="tablist"
-          aria-label="Chart timeframe"
-        >
-          {PERIODS.map((p) => {
-            const active = period === p.value;
-            return (
-              <button
-                key={p.value}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                disabled={isLoadingPeriod}
-                onClick={() => onPeriodChange(p.value)}
-                className={cn(
-                  'tabular-nums-mono rounded-md px-2.5 py-1 text-xs font-semibold transition-all',
-                  active
-                    ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/80'
-                    : 'text-slate-500 hover:text-slate-900',
-                  isLoadingPeriod && 'opacity-60',
-                )}
-              >
-                {p.label}
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Candles / Line Toggle */}
+          <div
+            className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+            role="tablist"
+            aria-label="Chart display mode"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={chartMode === 'candles'}
+              onClick={() => setChartMode('candles')}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition-all',
+                chartMode === 'candles'
+                  ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/80'
+                  : 'text-slate-500 hover:text-slate-900',
+              )}
+            >
+              <CandlestickChart className="h-3.5 w-3.5" />
+              Candles
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={chartMode === 'line'}
+              onClick={() => setChartMode('line')}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition-all',
+                chartMode === 'line'
+                  ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/80'
+                  : 'text-slate-500 hover:text-slate-900',
+              )}
+            >
+              <LineChartIcon className="h-3.5 w-3.5" />
+              Line
+            </button>
+          </div>
+
+          {/* Timeframe Toggle */}
+          <div
+            className="inline-flex max-w-full flex-wrap rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+            role="tablist"
+            aria-label="Chart timeframe"
+          >
+            {PERIODS.map((p) => {
+              const active = period === p.value;
+              return (
+                <button
+                  key={p.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  disabled={isLoadingPeriod}
+                  onClick={() => onPeriodChange(p.value)}
+                  className={cn(
+                    'tabular-nums-mono rounded-md px-2.5 py-1 text-xs font-semibold transition-all',
+                    active
+                      ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/80'
+                      : 'text-slate-500 hover:text-slate-900',
+                    isLoadingPeriod && 'opacity-60',
+                  )}
+                >
+                  {p.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
 
@@ -257,7 +445,7 @@ export function PriceChartCard({
 
         <ResponsiveContainer width="100%" height="100%">
           <ComposedChart
-            data={ohlcv}
+            data={chartData}
             margin={{ top: 10, right: 12, left: 4, bottom: 4 }}
           >
             <defs>
@@ -321,17 +509,27 @@ export function PriceChartCard({
               />
             )}
 
-            <Area
-              yAxisId="price"
-              type="monotone"
-              dataKey="close"
-              stroke={strokeColor}
-              strokeWidth={2}
-              fill={`url(#${gradId})`}
-              dot={false}
-              activeDot={{ r: 4, fill: strokeColor, stroke: '#FFFFFF', strokeWidth: 2 }}
-              isAnimationActive={false}
-            />
+            {chartMode === 'candles' ? (
+              <Bar
+                yAxisId="price"
+                dataKey="candleRange"
+                shape={<CandlestickShape />}
+                isAnimationActive={false}
+                maxBarSize={12}
+              />
+            ) : (
+              <Area
+                yAxisId="price"
+                type="monotone"
+                dataKey="close"
+                stroke={strokeColor}
+                strokeWidth={2}
+                fill={`url(#${gradId})`}
+                dot={false}
+                activeDot={{ r: 4, fill: strokeColor, stroke: '#FFFFFF', strokeWidth: 2 }}
+                isAnimationActive={false}
+              />
+            )}
 
             {showEma20 && (
               <Line

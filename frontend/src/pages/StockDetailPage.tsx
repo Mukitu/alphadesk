@@ -26,6 +26,7 @@ import { ShareableReportCard } from '../components/stock/ShareableReportCard';
 import { getStockAiBrief, getStockDetail, toggleWatchlistRemote } from '../lib/api';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
+import { useProPrice } from '../hooks/useProPrice';
 import {
   cn,
   formatMarketCap,
@@ -56,6 +57,7 @@ export function StockDetailPage({ health }: StockDetailPageProps) {
     dailyLimit,
     checkAndConsumeDailyQuota,
   } = useAuth();
+  const { priceLabel } = useProPrice();
   const ticker = (rawTicker || '').toUpperCase().trim().replace('.', '-');
 
   const [period, setPeriod] = useState<ChartPeriod>('1y');
@@ -613,7 +615,9 @@ export function StockDetailPage({ health }: StockDetailPageProps) {
                   ? isSuspended
                     ? 'Account Suspended'
                     : `Daily Free Limit Reached (${quotaUsed}/${quotaLimit})`
-                  : 'Unlock Full Quant Intelligence — $19/mo'
+                  : priceLabel
+                    ? `Unlock Full Quant Intelligence — $${priceLabel}/mo`
+                    : 'Unlock Full Quant Intelligence'
               }
               description={
                 user && !quotaAllowed

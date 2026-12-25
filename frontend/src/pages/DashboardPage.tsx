@@ -18,6 +18,7 @@ import {
 import { ScoreBar } from '../components/ScoreBar';
 import { SignalBadge } from '../components/SignalBadge';
 import { useAuth } from '../context/AuthContext';
+import { useProPrice } from '../hooks/useProPrice';
 import { UNIVERSE_FALLBACK_STOCKS } from '../data/universeFallback';
 import {
   getSubscriptionStatus,
@@ -40,6 +41,7 @@ interface DashboardPageProps {
 
 export function DashboardPage({ stocks }: DashboardPageProps) {
   const { user, profile, isPro, loading: authLoading } = useAuth();
+  const { priceLabel } = useProPrice();
 
   const [watchlist, setWatchlist] = useState<WatchlistWithStock[]>([]);
   const [alerts, setAlerts] = useState<PriceAlertRecord[]>([]);
@@ -316,7 +318,7 @@ export function DashboardPage({ stocks }: DashboardPageProps) {
                   className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
-                  Upgrade to Pro — $19/mo
+                  {priceLabel ? `Upgrade to Pro — $${priceLabel}/mo` : 'Upgrade to Pro'}
                 </Link>
               )}
             </div>

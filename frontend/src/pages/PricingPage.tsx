@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { getPublicSettings } from '../lib/api';
+import { formatProPrice, useProPrice } from '../hooks/useProPrice';
 import { supabase } from '../lib/supabase';
 import type { PromoCouponRecord } from '../types/stock';
 
@@ -44,34 +44,12 @@ const PRO_FEATURES = [
   'Priority model upgrades & new equity coverage',
 ];
 
-const PRO_PRICE_CACHE_KEY = 'alphadesk_pro_price';
-
-function readCachedProPrice(): number | null {
-  try {
-    const raw = window.localStorage.getItem(PRO_PRICE_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = parseFloat(raw);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeCachedProPrice(price: number): void {
-  try {
-    window.localStorage.setItem(PRO_PRICE_CACHE_KEY, String(price));
-  } catch {
-    // ignore storage quota/privacy errors
-  }
-}
-
 export function PricingPage() {
   const { user, isPro, dailyLimit, refreshProfile } = useAuth();
   const navigate = useNavigate();
 
   const [paddle, setPaddle] = useState<Paddle | null>(null);
-  const [proPrice, setProPrice] = useState<number | null>(() => readCachedProPrice());
-  const [activePriceId, setActivePriceId] = useState<string>(PADDLE_PRICE_ID);
+  const { proPrice, activePriceId } = useProPrice();
   const [showPendingModal, setShowPendingModal] = useState(false);
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [checkoutNotice, setCheckoutNotice] = useState<string | null>(null);
@@ -86,63 +64,6 @@ export function PricingPage() {
     /\/+$/,
     '',
   );
-
-  // Load dynamic pricing & active Paddle Price ID from platform_settings
-  useEffect(() => {
-    let active = true;
-
-    const applyPrice = (raw: unknown): boolean => {
-      const parsed = parseFloat(String(raw ?? ''));
-      if (Number.isFinite(parsed) && parsed > 0) {
-        if (active) setProPrice(parsed);
-        writeCachedProPrice(parsed);
-        return true;
-      }
-      return false;
-    };
-
-    const loadFromSupabaseFallback = async (): Promise<boolean> => {
-      if (!supabase) return false;
-      const { data, error } = await supabase
-        .from('platform_settings')
-        .select('key,value')
-        .in('key', ['pro_monthly_price', 'paddle_price_id']);
-      if (error || !data) return false;
-      let foundPrice = false;
-      for (const row of data) {
-        if (row.key === 'pro_monthly_price') {
-          if (applyPrice(row.value)) foundPrice = true;
-        } else if (row.key === 'paddle_price_id' && String(row.value).trim()) {
-          if (active) setActivePriceId(String(row.value).trim());
-        }
-      }
-      return foundPrice;
-    };
-
-    void getPublicSettings()
-      .then(async (s) => {
-        const foundPrice = applyPrice(s.pro_monthly_price);
-        if (s.paddle_price_id && s.paddle_price_id.trim() && active) {
-          setActivePriceId(s.paddle_price_id.trim());
-        }
-        if (!foundPrice) {
-          const fallbackFound = await loadFromSupabaseFallback();
-          if (!fallbackFound && active) {
-            setProPrice((prev) => prev ?? 19);
-          }
-        }
-      })
-      .catch(async () => {
-        const fallbackFound = await loadFromSupabaseFallback();
-        if (!fallbackFound && active) {
-          setProPrice((prev) => prev ?? 19);
-        }
-      });
-
-    return () => {
-      active = false;
-    };
-  }, []);
 
   // Initialize Paddle Billing SDK when client token is configured
   useEffect(() => {
@@ -280,11 +201,7 @@ export function PricingPage() {
         : proPrice;
 
   const formattedDiscountedPrice =
-    discountedPrice === null
-      ? null
-      : discountedPrice % 1 === 0
-        ? discountedPrice.toFixed(0)
-        : discountedPrice.toFixed(2);
+    discountedPrice === null ? null : formatProPrice(discountedPrice);
 
   return (
     <>

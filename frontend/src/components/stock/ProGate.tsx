@@ -9,6 +9,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { cn } from '../../lib/format';
+import { useProPrice } from '../../hooks/useProPrice';
 
 interface ProGateProps {
   isPro?: boolean;
@@ -28,12 +29,18 @@ const HIGHLIGHTS = [
 export function ProGate({
   isPro = false,
   children,
-  title = 'Unlock Full Quant Intelligence — $19/mo',
+  title,
   description = 'Go beyond surface quotes with institutional ML probability models, full technical confluence diagnostics, and disciplined risk sizing.',
   ctaLabel = 'Unlock Full Quant Intelligence',
   ctaTo = '/pricing',
 }: ProGateProps) {
   const isDev = import.meta.env.DEV;
+  const { priceLabel } = useProPrice();
+  const resolvedTitle =
+    title ??
+    (priceLabel
+      ? `Unlock Full Quant Intelligence — $${priceLabel}/mo`
+      : 'Unlock Full Quant Intelligence');
   const [searchParams, setSearchParams] = useSearchParams();
   const previewParam = isDev && searchParams.get('previewPro') === 'true';
   const [devUnlocked, setDevUnlocked] = useState(previewParam);
@@ -116,7 +123,7 @@ export function ProGate({
               </div>
 
               <h3 className="mt-2.5 font-display text-lg font-bold tracking-tight text-slate-900 sm:mt-3 sm:text-2xl">
-                {title}
+                {resolvedTitle}
               </h3>
               <p className="mt-1.5 text-xs text-slate-600 sm:mt-2 sm:text-sm">{description}</p>
 

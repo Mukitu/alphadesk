@@ -13,7 +13,7 @@ export function Footer() {
             <BrandLogo />
             <p className="mt-3 max-w-sm text-sm leading-relaxed text-slate-500">
               Institutional-grade US equity quantitative intelligence. Multi-indicator
-              confluence scoring, support/resistance mapping, and XGBoost breakout
+              confluence scoring, support/resistance mapping, and AlphaDesk ML breakout
               probabilities delivered on a clean, distraction-free terminal.
             </p>
             <p className="mt-4 font-mono text-xs text-slate-400">

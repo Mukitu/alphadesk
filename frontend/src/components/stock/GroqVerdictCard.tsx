@@ -56,9 +56,7 @@ export function GroqVerdictCard({
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
                 <Bot className="h-3.5 w-3.5" />
-                {brief?.source === 'groq'
-                  ? `Groq AI · ${brief.model}`
-                  : 'AlphaDesk AI Strategist'}
+                AlphaDesk Quant AI
               </span>
               {brief?.generated_at && (
                 <span className="text-[11px] text-slate-400">
@@ -104,7 +102,7 @@ export function GroqVerdictCard({
           <div className="flex items-center gap-3 py-8 text-sm text-slate-500">
             <Loader2 className="h-5 w-5 animate-spin text-indigo-600" />
             <span>
-              Synthesizing real-time technicals, ML probabilities & key levels via Groq AI...
+              Synthesizing real-time technicals, ML probabilities & key levels via AlphaDesk Quant AI...
             </span>
           </div>
         )}

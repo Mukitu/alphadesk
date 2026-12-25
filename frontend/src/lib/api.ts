@@ -382,7 +382,12 @@ export async function adminUpsertSetting(
   key: string,
   value: string,
   description?: string | null,
-): Promise<PlatformSettingRecord> {
+): Promise<{
+  setting: PlatformSettingRecord;
+  paddle_synced?: boolean;
+  paddle_price_id?: string | null;
+  paddle_message?: string | null;
+}> {
   const response = await fetch(
     `${API_BASE_URL}/api/admin/settings/${encodeURIComponent(key)}`,
     {
@@ -392,8 +397,12 @@ export async function adminUpsertSetting(
     },
   );
   if (!response.ok) throw await parseError(response, 'Failed to save setting');
-  const body = (await response.json()) as { setting: PlatformSettingRecord };
-  return body.setting;
+  return (await response.json()) as {
+    setting: PlatformSettingRecord;
+    paddle_synced?: boolean;
+    paddle_price_id?: string | null;
+    paddle_message?: string | null;
+  };
 }
 
 export async function adminDeleteSetting(key: string): Promise<void> {

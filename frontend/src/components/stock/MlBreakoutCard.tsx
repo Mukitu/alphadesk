@@ -67,7 +67,7 @@ export function MlBreakoutCard({
           <div>
             <div className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
               <BrainCircuit className="h-3 w-3" />
-              XGBoost {modelVersion ? `v${modelVersion}` : 'Classifier'}
+              AlphaDesk ML Engine {modelVersion ? `v${modelVersion}` : 'v2.0'}
             </div>
             <h3 className="mt-2 font-display text-lg font-bold text-slate-900">
               ML Breakout Probability
@@ -148,7 +148,7 @@ export function MlBreakoutCard({
               <span>
                 {modelLoaded
                   ? 'Strict TimeSeriesSplit model active with 5-day embargo gap.'
-                  : 'Run `python -m backend.ml.train_model` to load live XGBoost breakout probabilities.'}
+                  : 'AlphaDesk ML Engine breakout probabilities are calibrating.'}
               </span>
             </div>
           )}

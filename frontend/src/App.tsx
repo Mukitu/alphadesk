@@ -40,7 +40,7 @@ function AppShell() {
 
       // 2. Primary fetch via FastAPI /api/stocks, fallback to direct Supabase read
       try {
-        const res = await getStocks({ limit: 100 }, controller.signal);
+        const res = await getStocks({ limit: 150 }, controller.signal);
         if (res.data && res.data.length > 0) {
           setStocks(res.data);
           setSource(res.source);

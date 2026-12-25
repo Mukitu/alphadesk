@@ -347,22 +347,38 @@ export function AdminPage({ health }: AdminPageProps) {
     setSavingSetting(true);
     setErrorMsg(null);
     try {
-      const saved = await adminUpsertSetting(
+      const res = await adminUpsertSetting(
         settingKey.trim(),
         settingValue,
         settingDesc.trim() || null,
       );
+      const saved = res.setting;
       setSettings((prev) => {
-        const idx = prev.findIndex((s) => s.key === saved.key);
-        if (idx === -1) return [...prev, saved].sort((a, b) => a.key.localeCompare(b.key));
-        const next = [...prev];
-        next[idx] = saved;
-        return next;
+        let next = [...prev];
+        const upsertLocal = (row: PlatformSettingRecord) => {
+          const idx = next.findIndex((s) => s.key === row.key);
+          if (idx === -1) next.push(row);
+          else next[idx] = row;
+        };
+        upsertLocal(saved);
+        if (res.paddle_synced && res.paddle_price_id) {
+          upsertLocal({
+            key: 'paddle_price_id',
+            value: res.paddle_price_id,
+            description: `Active Paddle Checkout price ID (synced from pro_monthly_price=$${saved.value})`,
+            updated_at: new Date().toISOString(),
+          });
+        }
+        return next.sort((a, b) => a.key.localeCompare(b.key));
       });
       setSettingKey('');
       setSettingValue('');
       setSettingDesc('');
-      flashNotice(`Saved setting "${saved.key}".`);
+      flashNotice(
+        res.paddle_message
+          ? `Saved "${saved.key}". ${res.paddle_message}`
+          : `Saved setting "${saved.key}".`,
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save setting.');
     } finally {
