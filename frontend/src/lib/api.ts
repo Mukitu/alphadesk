@@ -1,3 +1,4 @@
+import { supabase } from './supabase';
 import type {
   AiBriefResponse,
   ChartPeriod,
@@ -46,6 +47,31 @@ async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   return (await response.json()) as T;
 }
 
+async function buildAdminHeaders(includeJson = false): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (includeJson) headers['Content-Type'] = 'application/json';
+
+  if (supabase) {
+    const { data } = await supabase.auth.getSession();
+    const accessToken = data.session?.access_token;
+    if (accessToken) {
+      headers.Authorization = `Bearer ${accessToken}`;
+    }
+  }
+  return headers;
+}
+
+async function parseError(response: Response, fallback: string): Promise<ApiError> {
+  let msg = `${fallback} (${response.status})`;
+  try {
+    const err = (await response.json()) as { detail?: string };
+    if (err.detail) msg = err.detail;
+  } catch {
+    // ignore
+  }
+  return new ApiError(msg, response.status);
+}
+
 export async function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
   return requestJson<HealthResponse>('/api/health', signal);
 }
@@ -80,24 +106,6 @@ export async function getStockDetail(
     `/api/stock/${normalized}${qs ? `?${qs}` : ''}`,
     options.signal,
   );
-}
-
-function buildAdminHeaders(adminKey?: string, includeJson = false): Record<string, string> {
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (includeJson) headers['Content-Type'] = 'application/json';
-  if (adminKey?.trim()) headers['X-Admin-Key'] = adminKey.trim();
-  return headers;
-}
-
-async function parseError(response: Response, fallback: string): Promise<ApiError> {
-  let msg = `${fallback} (${response.status})`;
-  try {
-    const err = (await response.json()) as { detail?: string };
-    if (err.detail) msg = err.detail;
-  } catch {
-    // ignore
-  }
-  return new ApiError(msg, response.status);
 }
 
 export async function toggleWatchlistRemote(
@@ -159,14 +167,13 @@ export async function consumeQuotaRemote(userId: string): Promise<{
   };
 }
 
-export async function adminListUsers(
-  adminKey?: string,
-  search?: string,
-): Promise<ProfileRecord[]> {
+// --- Admin Endpoints (Pure Supabase Session JWT Auth) ---
+
+export async function adminListUsers(search?: string): Promise<ProfileRecord[]> {
   const qs = search?.trim() ? `?search=${encodeURIComponent(search.trim())}` : '';
   const response = await fetch(`${API_BASE_URL}/api/admin/users${qs}`, {
     method: 'GET',
-    headers: buildAdminHeaders(adminKey),
+    headers: await buildAdminHeaders(),
   });
   if (!response.ok) throw await parseError(response, 'Failed to load users');
   const body = (await response.json()) as { data: ProfileRecord[] };
@@ -181,13 +188,12 @@ export async function adminUpdateUserPro(
     pro_expires_at?: string | null;
     subscription_status?: 'active' | 'trialing' | 'inactive' | 'canceled';
   },
-  adminKey?: string,
 ): Promise<ProfileRecord> {
   const response = await fetch(
     `${API_BASE_URL}/api/admin/users/${encodeURIComponent(userId)}/pro`,
     {
       method: 'PATCH',
-      headers: buildAdminHeaders(adminKey, true),
+      headers: await buildAdminHeaders(true),
       body: JSON.stringify(payload),
     },
   );
@@ -199,13 +205,12 @@ export async function adminUpdateUserPro(
 export async function adminUpdateUserRole(
   userId: string,
   role: UserRole,
-  adminKey?: string,
 ): Promise<ProfileRecord> {
   const response = await fetch(
     `${API_BASE_URL}/api/admin/users/${encodeURIComponent(userId)}/role`,
     {
       method: 'PATCH',
-      headers: buildAdminHeaders(adminKey, true),
+      headers: await buildAdminHeaders(true),
       body: JSON.stringify({ role }),
     },
   );
@@ -217,13 +222,12 @@ export async function adminUpdateUserRole(
 export async function adminSuspendUser(
   userId: string,
   isSuspended: boolean,
-  adminKey?: string,
 ): Promise<ProfileRecord> {
   const response = await fetch(
     `${API_BASE_URL}/api/admin/users/${encodeURIComponent(userId)}/suspend`,
     {
       method: 'PATCH',
-      headers: buildAdminHeaders(adminKey, true),
+      headers: await buildAdminHeaders(true),
       body: JSON.stringify({ is_suspended: isSuspended }),
     },
   );
@@ -232,47 +236,45 @@ export async function adminSuspendUser(
   return body.profile;
 }
 
-export async function adminDeleteUser(userId: string, adminKey?: string): Promise<void> {
+export async function adminDeleteUser(userId: string): Promise<void> {
   const response = await fetch(
     `${API_BASE_URL}/api/admin/users/${encodeURIComponent(userId)}`,
     {
       method: 'DELETE',
-      headers: buildAdminHeaders(adminKey),
+      headers: await buildAdminHeaders(),
     },
   );
   if (!response.ok) throw await parseError(response, 'Failed to delete user');
 }
 
-// --- Promo Coupons CRUD ---
-
-export async function adminListCoupons(adminKey?: string): Promise<PromoCouponRecord[]> {
+export async function adminListCoupons(): Promise<PromoCouponRecord[]> {
   const response = await fetch(`${API_BASE_URL}/api/admin/coupons`, {
     method: 'GET',
-    headers: buildAdminHeaders(adminKey),
+    headers: await buildAdminHeaders(),
   });
   if (!response.ok) throw await parseError(response, 'Failed to load coupons');
   const body = (await response.json()) as { data: PromoCouponRecord[] };
   return body.data ?? [];
 }
 
-export async function adminCreateCoupon(
-  payload: {
-    code: string;
-    discount_percent: number;
-    max_uses?: number | null;
-    expires_at?: string | null;
-    is_active?: boolean;
-  },
-  adminKey?: string,
-): Promise<PromoCouponRecord> {
+export async function adminCreateCoupon(payload: {
+  code: string;
+  discount_percent: number;
+  max_uses?: number | null;
+  expires_at?: string | null;
+  is_active?: boolean;
+}): Promise<{ coupon: PromoCouponRecord; paddle_synced?: boolean; paddle_warning?: string | null }> {
   const response = await fetch(`${API_BASE_URL}/api/admin/coupons`, {
     method: 'POST',
-    headers: buildAdminHeaders(adminKey, true),
+    headers: await buildAdminHeaders(true),
     body: JSON.stringify(payload),
   });
   if (!response.ok) throw await parseError(response, 'Failed to create coupon');
-  const body = (await response.json()) as { coupon: PromoCouponRecord };
-  return body.coupon;
+  return (await response.json()) as {
+    coupon: PromoCouponRecord;
+    paddle_synced?: boolean;
+    paddle_warning?: string | null;
+  };
 }
 
 export async function adminUpdateCoupon(
@@ -284,13 +286,12 @@ export async function adminUpdateCoupon(
     expires_at: string | null;
     is_active: boolean;
   }>,
-  adminKey?: string,
 ): Promise<PromoCouponRecord> {
   const response = await fetch(
     `${API_BASE_URL}/api/admin/coupons/${encodeURIComponent(couponId)}`,
     {
       method: 'PATCH',
-      headers: buildAdminHeaders(adminKey, true),
+      headers: await buildAdminHeaders(true),
       body: JSON.stringify(payload),
     },
   );
@@ -299,23 +300,21 @@ export async function adminUpdateCoupon(
   return body.coupon;
 }
 
-export async function adminDeleteCoupon(couponId: string, adminKey?: string): Promise<void> {
+export async function adminDeleteCoupon(couponId: string): Promise<void> {
   const response = await fetch(
     `${API_BASE_URL}/api/admin/coupons/${encodeURIComponent(couponId)}`,
     {
       method: 'DELETE',
-      headers: buildAdminHeaders(adminKey),
+      headers: await buildAdminHeaders(),
     },
   );
   if (!response.ok) throw await parseError(response, 'Failed to delete coupon');
 }
 
-// --- Platform Settings CRUD ---
-
-export async function adminListSettings(adminKey?: string): Promise<PlatformSettingRecord[]> {
+export async function adminListSettings(): Promise<PlatformSettingRecord[]> {
   const response = await fetch(`${API_BASE_URL}/api/admin/settings`, {
     method: 'GET',
-    headers: buildAdminHeaders(adminKey),
+    headers: await buildAdminHeaders(),
   });
   if (!response.ok) throw await parseError(response, 'Failed to load platform settings');
   const body = (await response.json()) as { data: PlatformSettingRecord[] };
@@ -326,13 +325,12 @@ export async function adminUpsertSetting(
   key: string,
   value: string,
   description?: string | null,
-  adminKey?: string,
 ): Promise<PlatformSettingRecord> {
   const response = await fetch(
     `${API_BASE_URL}/api/admin/settings/${encodeURIComponent(key)}`,
     {
       method: 'PUT',
-      headers: buildAdminHeaders(adminKey, true),
+      headers: await buildAdminHeaders(true),
       body: JSON.stringify({ value, description: description ?? null }),
     },
   );
@@ -341,12 +339,12 @@ export async function adminUpsertSetting(
   return body.setting;
 }
 
-export async function adminDeleteSetting(key: string, adminKey?: string): Promise<void> {
+export async function adminDeleteSetting(key: string): Promise<void> {
   const response = await fetch(
     `${API_BASE_URL}/api/admin/settings/${encodeURIComponent(key)}`,
     {
       method: 'DELETE',
-      headers: buildAdminHeaders(adminKey),
+      headers: await buildAdminHeaders(),
     },
   );
   if (!response.ok) throw await parseError(response, 'Failed to delete setting');
@@ -362,18 +360,11 @@ export interface RetrainResponse {
 }
 
 export async function triggerMlRetrain(
-  adminKey: string,
   params: { years?: number; horizon?: number; target_pct?: number; log_run?: boolean } = {},
 ): Promise<RetrainResponse> {
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    'Content-Type': 'application/json',
-  };
-  if (adminKey.trim()) headers['X-Admin-Key'] = adminKey.trim();
-
   const response = await fetch(`${API_BASE_URL}/api/ml/retrain`, {
     method: 'POST',
-    headers,
+    headers: await buildAdminHeaders(true),
     body: JSON.stringify({
       years: params.years ?? 5,
       horizon: params.horizon ?? 5,
@@ -381,15 +372,6 @@ export async function triggerMlRetrain(
       log_run: params.log_run ?? true,
     }),
   });
-  if (!response.ok) {
-    let msg = `Retrain request failed (${response.status})`;
-    try {
-      const err = (await response.json()) as { detail?: string };
-      if (err.detail) msg = err.detail;
-    } catch {
-      // ignore
-    }
-    throw new ApiError(msg, response.status);
-  }
+  if (!response.ok) throw await parseError(response, 'Retrain request failed');
   return (await response.json()) as RetrainResponse;
 }

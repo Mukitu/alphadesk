@@ -7,7 +7,6 @@ import {
   Calendar,
   CheckCircle2,
   Cpu,
-  KeyRound,
   Lock,
   Pencil,
   Play,
@@ -66,7 +65,6 @@ export function AdminPage({ health }: AdminPageProps) {
   const { user, isAdmin, isSuperAdmin, loading: authLoading } = useAuth();
 
   const [activeTab, setActiveTab] = useState<AdminTab>('users');
-  const [adminKey, setAdminKey] = useState('');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -134,9 +132,9 @@ export function AdminPage({ health }: AdminPageProps) {
       }
 
       const [uRes, cRes, sRes] = await Promise.allSettled([
-        adminListUsers(adminKey),
-        adminListCoupons(adminKey),
-        adminListSettings(adminKey),
+        adminListUsers(),
+        adminListCoupons(),
+        adminListSettings(),
       ]);
 
       if (uRes.status === 'fulfilled') setUsers(uRes.value);
@@ -147,7 +145,7 @@ export function AdminPage({ health }: AdminPageProps) {
     } finally {
       setLoading(false);
     }
-  }, [isAdmin, adminKey]);
+  }, [isAdmin]);
 
   useEffect(() => {
     if (isAdmin) void loadAll();
@@ -198,7 +196,7 @@ export function AdminPage({ health }: AdminPageProps) {
         payload.days = parseInt(grantMode, 10) || 30;
       }
 
-      const updated = await adminUpdateUserPro(grantTarget.id, payload, adminKey);
+      const updated = await adminUpdateUserPro(grantTarget.id, payload);
       setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
       setGrantTarget(null);
       flashNotice(`Updated Pro access for ${updated.email ?? updated.id}.`);
@@ -215,7 +213,6 @@ export function AdminPage({ health }: AdminPageProps) {
       const updated = await adminUpdateUserPro(
         target.id,
         { is_pro: false, subscription_status: 'inactive', pro_expires_at: null },
-        adminKey,
       );
       setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
       flashNotice(`Revoked Pro access for ${target.email}.`);
@@ -229,7 +226,7 @@ export function AdminPage({ health }: AdminPageProps) {
   const handleChangeRole = async (target: ProfileRecord, nextRole: UserRole) => {
     setBusyId(target.id);
     try {
-      const updated = await adminUpdateUserRole(target.id, nextRole, adminKey);
+      const updated = await adminUpdateUserRole(target.id, nextRole);
       setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
       flashNotice(`Changed role for ${target.email} to ${nextRole}.`);
     } catch (err) {
@@ -242,7 +239,7 @@ export function AdminPage({ health }: AdminPageProps) {
   const handleToggleSuspend = async (target: ProfileRecord) => {
     setBusyId(target.id);
     try {
-      const updated = await adminSuspendUser(target.id, !target.is_suspended, adminKey);
+      const updated = await adminSuspendUser(target.id, !target.is_suspended);
       setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
       flashNotice(
         `${updated.is_suspended ? 'Suspended' : 'Unsuspended'} ${target.email}.`,
@@ -258,7 +255,7 @@ export function AdminPage({ health }: AdminPageProps) {
     if (!window.confirm(`Permanently delete user ${target.email ?? target.id}?`)) return;
     setBusyId(target.id);
     try {
-      await adminDeleteUser(target.id, adminKey);
+      await adminDeleteUser(target.id);
       setUsers((prev) => prev.filter((u) => u.id !== target.id));
       flashNotice(`Deleted user ${target.email}.`);
     } catch (err) {
@@ -289,11 +286,11 @@ export function AdminPage({ health }: AdminPageProps) {
         expires_at: couponExpiry ? new Date(`${couponExpiry}T23:59:59Z`).toISOString() : null,
       };
       if (editingCouponId) {
-        const updated = await adminUpdateCoupon(editingCouponId, payload, adminKey);
+        const updated = await adminUpdateCoupon(editingCouponId, payload);
         setCoupons((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
         flashNotice(`Updated coupon ${updated.code}.`);
       } else {
-        const result = await adminCreateCoupon({ ...payload, is_active: true }, adminKey);
+        const result = await adminCreateCoupon({ ...payload, is_active: true });
         setCoupons((prev) => [result.coupon, ...prev]);
         if (result.paddle_synced) {
           flashNotice(`Created coupon ${result.coupon.code} and synced to Paddle Checkout.`);
@@ -313,7 +310,7 @@ export function AdminPage({ health }: AdminPageProps) {
 
   const handleToggleCoupon = async (c: PromoCouponRecord) => {
     try {
-      const updated = await adminUpdateCoupon(c.id, { is_active: !c.is_active }, adminKey);
+      const updated = await adminUpdateCoupon(c.id, { is_active: !c.is_active });
       setCoupons((prev) => prev.map((row) => (row.id === updated.id ? updated : row)));
       flashNotice(`Coupon ${c.code} marked ${updated.is_active ? 'active' : 'inactive'}.`);
     } catch (err) {
@@ -323,7 +320,7 @@ export function AdminPage({ health }: AdminPageProps) {
 
   const handleDeleteCoupon = async (c: PromoCouponRecord) => {
     try {
-      await adminDeleteCoupon(c.id, adminKey);
+      await adminDeleteCoupon(c.id);
       setCoupons((prev) => prev.filter((row) => row.id !== c.id));
       flashNotice(`Deleted coupon ${c.code}.`);
     } catch (err) {
@@ -342,7 +339,6 @@ export function AdminPage({ health }: AdminPageProps) {
         settingKey.trim(),
         settingValue,
         settingDesc.trim() || null,
-        adminKey,
       );
       setSettings((prev) => {
         const idx = prev.findIndex((s) => s.key === saved.key);
@@ -364,7 +360,7 @@ export function AdminPage({ health }: AdminPageProps) {
 
   const handleDeleteSetting = async (key: string) => {
     try {
-      await adminDeleteSetting(key, adminKey);
+      await adminDeleteSetting(key);
       setSettings((prev) => prev.filter((s) => s.key !== key));
       flashNotice(`Deleted setting "${key}".`);
     } catch (err) {
@@ -376,7 +372,7 @@ export function AdminPage({ health }: AdminPageProps) {
     setRetraining(true);
     setErrorMsg(null);
     try {
-      const res = await triggerMlRetrain(adminKey);
+      const res = await triggerMlRetrain();
       flashNotice(`Retrain accepted (Job ${res.job_id}): ${res.message}`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Retrain trigger failed.');
@@ -473,21 +469,11 @@ export function AdminPage({ health }: AdminPageProps) {
             </p>
           </div>
 
-          <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
-            <div className="relative w-full sm:w-52">
-              <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-              <input
-                type="password"
-                value={adminKey}
-                onChange={(e) => setAdminKey(e.target.value)}
-                placeholder="X-Admin-Key (if set)"
-                className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50/60 pl-8 pr-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/15"
-              />
-            </div>
+          <div className="flex w-full sm:w-auto sm:items-center">
             <button
               type="button"
               onClick={() => void loadAll()}
-              className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 sm:w-auto"
+              className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50 sm:w-auto"
             >
               <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
               Reload

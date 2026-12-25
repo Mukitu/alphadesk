@@ -658,20 +658,82 @@ async def get_stock_detail(
     return {**analysis, "cached": False}
 
 
-def _require_admin_access(x_admin_key: str | None) -> Any:
-    """Validate X-Admin-Key (if configured) and return a service_role Supabase client."""
-    if ADMIN_API_KEY and (not x_admin_key or not hmac.compare_digest(x_admin_key, ADMIN_API_KEY)):
+def _verify_admin_access(authorization: str | None) -> Any:
+    """Authenticate an admin via Supabase Session JWT (`Authorization: Bearer <token>`).
+
+    Verifies the token with Supabase Auth and confirms the caller holds
+    `role in ('admin', 'super_admin')` in `public.profiles` (or is the permanent
+    owner account). Returns a `service_role` Supabase client.
+    """
+    if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing X-Admin-Key header.",
+            detail="Missing or invalid Authorization Bearer token. Please sign in.",
+        )
+
+    token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Empty Bearer access token.",
         )
 
     admin_client = _get_supabase_client(admin=True)
     if admin_client is None or not SUPABASE_SERVICE_ROLE_KEY:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="SUPABASE_SERVICE_ROLE_KEY must be configured in backend/.env for admin operations.",
+            detail="SUPABASE_SERVICE_ROLE_KEY must be configured on the backend for admin operations.",
         )
+
+    # Verify JWT directly with Supabase Auth
+    try:
+        user_resp = admin_client.auth.get_user(token)
+        auth_user = getattr(user_resp, "user", None)
+    except Exception as exc:
+        logger.warning("Supabase JWT verification failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired Supabase session token.",
+        ) from exc
+
+    if auth_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired Supabase session token.",
+        )
+
+    user_id = str(getattr(auth_user, "id", "") or "").strip()
+    user_email = str(getattr(auth_user, "email", "") or "").strip().lower()
+
+    if user_email == OWNER_SUPER_ADMIN_EMAIL:
+        return admin_client
+
+    prof_resp = (
+        admin_client.table("profiles")
+        .select("role,is_suspended")
+        .eq("id", user_id)
+        .limit(1)
+        .execute()
+    )
+    if not prof_resp.data:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin profile not found.",
+        )
+
+    row = prof_resp.data[0]
+    if row.get("is_suspended"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Suspended accounts cannot access admin operations.",
+        )
+
+    if str(row.get("role") or "").lower() not in {"admin", "super_admin"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin or Super Admin role required.",
+        )
+
     return admin_client
 
 
@@ -782,10 +844,10 @@ async def consume_daily_analysis_quota(payload: QuotaConsumeRequest) -> dict[str
 @app.get("/api/admin/users", tags=["Admin / ML"])
 async def admin_list_users(
     search: str | None = Query(default=None),
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
     """List registered user profiles using service_role."""
-    admin_client = _require_admin_access(x_admin_key)
+    admin_client = _verify_admin_access(authorization)
     query = admin_client.table("profiles").select(
         "id,email,full_name,role,is_pro,pro_expires_at,is_suspended,daily_analyses_count,daily_analyses_date,subscription_status,paddle_customer_id,created_at,updated_at"
     )
@@ -800,10 +862,10 @@ async def admin_list_users(
 async def admin_toggle_user_pro(
     user_id: str,
     payload: ToggleProRequest,
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
     """Grant, extend, or revoke a user's Pro / Trial entitlement via service_role."""
-    admin_client = _require_admin_access(x_admin_key)
+    admin_client = _verify_admin_access(authorization)
     _fetch_target_profile(admin_client, user_id)
 
     now = datetime.now(timezone.utc)
@@ -833,10 +895,10 @@ async def admin_toggle_user_pro(
 async def admin_update_user_role(
     user_id: str,
     payload: UpdateRoleRequest,
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
     """Update a user's platform role (`user`, `admin`, `super_admin`)."""
-    admin_client = _require_admin_access(x_admin_key)
+    admin_client = _verify_admin_access(authorization)
     target = _fetch_target_profile(admin_client, user_id)
     if _is_owner_email(target.get("email")) and payload.role != "super_admin":
         raise HTTPException(
@@ -857,10 +919,10 @@ async def admin_update_user_role(
 async def admin_suspend_user(
     user_id: str,
     payload: SuspendUserRequest,
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
     """Suspend or unsuspend a user account."""
-    admin_client = _require_admin_access(x_admin_key)
+    admin_client = _verify_admin_access(authorization)
     target = _fetch_target_profile(admin_client, user_id)
     if _is_owner_email(target.get("email")) and payload.is_suspended:
         raise HTTPException(
@@ -887,10 +949,10 @@ async def admin_suspend_user(
 @app.delete("/api/admin/users/{user_id}", tags=["Admin / ML"])
 async def admin_delete_user(
     user_id: str,
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
     """Delete a user account (profile + auth.users record when permitted)."""
-    admin_client = _require_admin_access(x_admin_key)
+    admin_client = _verify_admin_access(authorization)
     target = _fetch_target_profile(admin_client, user_id)
     if _is_owner_email(target.get("email")):
         raise HTTPException(
@@ -912,9 +974,9 @@ async def admin_delete_user(
 
 @app.get("/api/admin/coupons", tags=["Admin / Coupons"])
 async def admin_list_coupons(
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
-    admin_client = _require_admin_access(x_admin_key)
+    admin_client = _verify_admin_access(authorization)
     resp = admin_client.table("coupons").select("*").order("created_at", desc=True).execute()
     return {"count": len(resp.data or []), "data": resp.data or []}
 
@@ -972,9 +1034,9 @@ async def _sync_coupon_to_paddle(
 @app.post("/api/admin/coupons", status_code=status.HTTP_201_CREATED, tags=["Admin / Coupons"])
 async def admin_create_coupon(
     payload: CouponCreateRequest,
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
-    admin_client = _require_admin_access(x_admin_key)
+    admin_client = _verify_admin_access(authorization)
     clean_code = payload.code.strip().upper()
     body = {
         "code": clean_code,
@@ -1002,9 +1064,9 @@ async def admin_create_coupon(
 async def admin_update_coupon(
     coupon_id: str,
     payload: CouponUpdateRequest,
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
-    admin_client = _require_admin_access(x_admin_key)
+    admin_client = _verify_admin_access(authorization)
     updates = payload.model_dump(exclude_unset=True)
     if "code" in updates and updates["code"] is not None:
         updates["code"] = updates["code"].strip().upper()
@@ -1017,9 +1079,9 @@ async def admin_update_coupon(
 @app.delete("/api/admin/coupons/{coupon_id}", tags=["Admin / Coupons"])
 async def admin_delete_coupon(
     coupon_id: str,
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
-    admin_client = _require_admin_access(x_admin_key)
+    admin_client = _verify_admin_access(authorization)
     admin_client.table("coupons").delete().eq("id", coupon_id).execute()
     return {"deleted": True, "id": coupon_id}
 
@@ -1029,9 +1091,9 @@ async def admin_delete_coupon(
 
 @app.get("/api/admin/settings", tags=["Admin / Settings"])
 async def admin_list_settings(
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
-    admin_client = _require_admin_access(x_admin_key)
+    admin_client = _verify_admin_access(authorization)
     resp = admin_client.table("platform_settings").select("*").order("key").execute()
     return {"count": len(resp.data or []), "data": resp.data or []}
 
@@ -1040,9 +1102,9 @@ async def admin_list_settings(
 async def admin_upsert_setting(
     key: str,
     payload: SettingUpsertRequest,
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
-    admin_client = _require_admin_access(x_admin_key)
+    admin_client = _verify_admin_access(authorization)
     clean_key = key.strip().lower().replace(" ", "_")
     if not clean_key:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Setting key is required.")
@@ -1059,9 +1121,9 @@ async def admin_upsert_setting(
 @app.delete("/api/admin/settings/{key}", tags=["Admin / Settings"])
 async def admin_delete_setting(
     key: str,
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
-    admin_client = _require_admin_access(x_admin_key)
+    admin_client = _verify_admin_access(authorization)
     admin_client.table("platform_settings").delete().eq("key", key.strip()).execute()
     return {"deleted": True, "key": key.strip()}
 
@@ -1069,7 +1131,7 @@ async def admin_delete_setting(
 @app.post("/api/ml/retrain", status_code=status.HTTP_202_ACCEPTED, tags=["Admin / ML"])
 async def trigger_ml_retrain(
     payload: RetrainRequest,
-    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict[str, Any]:
     """Admin trigger skeleton for kicking off an XGBoost retraining job.
 
@@ -1077,12 +1139,7 @@ async def trigger_ml_retrain(
     worker (Celery / Cloud Run Job / GitHub Actions workflow) and reload the
     artifact upon completion.
     """
-    if ADMIN_API_KEY:
-        if not x_admin_key or not hmac.compare_digest(x_admin_key, ADMIN_API_KEY):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing X-Admin-Key header.",
-            )
+    _verify_admin_access(authorization)
 
     job_id = f"retrain-{int(time.time())}"
     logger.info(
@@ -1096,7 +1153,7 @@ async def trigger_ml_retrain(
         "status": "accepted",
         "job_id": job_id,
         "mode": "skeleton",
-        "auth_enforced": bool(ADMIN_API_KEY),
+        "auth_enforced": True,
         "params": payload.model_dump(),
         "message": (
             "Retrain trigger received. Wire this endpoint to a background worker "
