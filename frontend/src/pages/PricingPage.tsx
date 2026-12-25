@@ -44,12 +44,33 @@ const PRO_FEATURES = [
   'Priority model upgrades & new equity coverage',
 ];
 
+const PRO_PRICE_CACHE_KEY = 'alphadesk_pro_price';
+
+function readCachedProPrice(): number | null {
+  try {
+    const raw = window.localStorage.getItem(PRO_PRICE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = parseFloat(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedProPrice(price: number): void {
+  try {
+    window.localStorage.setItem(PRO_PRICE_CACHE_KEY, String(price));
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
 export function PricingPage() {
   const { user, isPro, dailyLimit, refreshProfile } = useAuth();
   const navigate = useNavigate();
 
   const [paddle, setPaddle] = useState<Paddle | null>(null);
-  const [proPrice, setProPrice] = useState<number>(19);
+  const [proPrice, setProPrice] = useState<number | null>(() => readCachedProPrice());
   const [activePriceId, setActivePriceId] = useState<string>(PADDLE_PRICE_ID);
   const [showPendingModal, setShowPendingModal] = useState(false);
   const [checkoutBusy, setCheckoutBusy] = useState(false);
@@ -68,33 +89,59 @@ export function PricingPage() {
 
   // Load dynamic pricing & active Paddle Price ID from platform_settings
   useEffect(() => {
+    let active = true;
+
+    const applyPrice = (raw: unknown): boolean => {
+      const parsed = parseFloat(String(raw ?? ''));
+      if (Number.isFinite(parsed) && parsed > 0) {
+        if (active) setProPrice(parsed);
+        writeCachedProPrice(parsed);
+        return true;
+      }
+      return false;
+    };
+
+    const loadFromSupabaseFallback = async (): Promise<boolean> => {
+      if (!supabase) return false;
+      const { data, error } = await supabase
+        .from('platform_settings')
+        .select('key,value')
+        .in('key', ['pro_monthly_price', 'paddle_price_id']);
+      if (error || !data) return false;
+      let foundPrice = false;
+      for (const row of data) {
+        if (row.key === 'pro_monthly_price') {
+          if (applyPrice(row.value)) foundPrice = true;
+        } else if (row.key === 'paddle_price_id' && String(row.value).trim()) {
+          if (active) setActivePriceId(String(row.value).trim());
+        }
+      }
+      return foundPrice;
+    };
+
     void getPublicSettings()
-      .then((s) => {
-        const parsed = parseFloat(s.pro_monthly_price ?? '19');
-        if (Number.isFinite(parsed) && parsed > 0) setProPrice(parsed);
-        if (s.paddle_price_id && s.paddle_price_id.trim()) {
+      .then(async (s) => {
+        const foundPrice = applyPrice(s.pro_monthly_price);
+        if (s.paddle_price_id && s.paddle_price_id.trim() && active) {
           setActivePriceId(s.paddle_price_id.trim());
         }
+        if (!foundPrice) {
+          const fallbackFound = await loadFromSupabaseFallback();
+          if (!fallbackFound && active) {
+            setProPrice((prev) => prev ?? 19);
+          }
+        }
       })
-      .catch(() => {
-        // Fallback to direct Supabase read for live settings
-        if (supabase) {
-          void supabase
-            .from('platform_settings')
-            .select('key,value')
-            .in('key', ['pro_monthly_price', 'paddle_price_id'])
-            .then(({ data }) => {
-              for (const row of data ?? []) {
-                if (row.key === 'pro_monthly_price') {
-                  const parsed = parseFloat(String(row.value));
-                  if (Number.isFinite(parsed) && parsed > 0) setProPrice(parsed);
-                } else if (row.key === 'paddle_price_id' && String(row.value).trim()) {
-                  setActivePriceId(String(row.value).trim());
-                }
-              }
-            });
+      .catch(async () => {
+        const fallbackFound = await loadFromSupabaseFallback();
+        if (!fallbackFound && active) {
+          setProPrice((prev) => prev ?? 19);
         }
       });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Initialize Paddle Billing SDK when client token is configured
@@ -225,9 +272,19 @@ export function PricingPage() {
     }
   };
 
-  const discountedPrice = appliedCoupon
-    ? Math.max(0, proPrice * (1 - appliedCoupon.discount_percent / 100))
-    : proPrice;
+  const discountedPrice =
+    proPrice === null
+      ? null
+      : appliedCoupon
+        ? Math.max(0, proPrice * (1 - appliedCoupon.discount_percent / 100))
+        : proPrice;
+
+  const formattedDiscountedPrice =
+    discountedPrice === null
+      ? null
+      : discountedPrice % 1 === 0
+        ? discountedPrice.toFixed(0)
+        : discountedPrice.toFixed(2);
 
   return (
     <>
@@ -235,7 +292,7 @@ export function PricingPage() {
         <title>Pricing — AlphaDesk Pro Quant Intelligence</title>
         <meta
           name="description"
-          content="Upgrade to AlphaDesk Pro for unlimited institutional US equity analysis, XGBoost breakout probabilities, full 20-indicator matrix, and position sizing."
+          content="Upgrade to AlphaDesk Pro for unlimited institutional US equity analysis, AlphaDesk ML breakout probabilities, full 20-indicator matrix, and position sizing."
         />
         <link rel="canonical" href={`${appUrl}/pricing`} />
       </Helmet>
@@ -320,14 +377,23 @@ export function PricingPage() {
               </p>
 
               <div className="mt-6 flex items-baseline gap-2">
-                {appliedCoupon && (
-                  <span className="tabular-nums-mono text-2xl font-bold text-slate-300 line-through">
-                    ${proPrice.toFixed(0)}
-                  </span>
+                {proPrice === null || formattedDiscountedPrice === null ? (
+                  <span
+                    className="inline-block h-10 w-20 animate-pulse rounded-md bg-slate-200"
+                    aria-label="Loading price"
+                  />
+                ) : (
+                  <>
+                    {appliedCoupon && (
+                      <span className="tabular-nums-mono text-2xl font-bold text-slate-300 line-through">
+                        ${proPrice % 1 === 0 ? proPrice.toFixed(0) : proPrice.toFixed(2)}
+                      </span>
+                    )}
+                    <span className="tabular-nums-mono text-4xl font-extrabold tracking-tight text-slate-900">
+                      ${formattedDiscountedPrice}
+                    </span>
+                  </>
                 )}
-                <span className="tabular-nums-mono text-4xl font-extrabold tracking-tight text-slate-900">
-                  ${discountedPrice % 1 === 0 ? discountedPrice.toFixed(0) : discountedPrice.toFixed(2)}
-                </span>
                 <span className="text-sm font-medium text-slate-500">/ month</span>
               </div>
               <p className="mt-1.5 text-xs font-medium text-indigo-700">
@@ -413,21 +479,23 @@ export function PricingPage() {
             ) : (
               <button
                 type="button"
-                disabled={checkoutBusy}
+                disabled={checkoutBusy || proPrice === null}
                 onClick={() => void handleUpgradeClick()}
                 className="mt-5 inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white shadow-sm shadow-indigo-600/20 transition hover:bg-indigo-700 disabled:opacity-60"
               >
-                {checkoutBusy ? (
+                {checkoutBusy || proPrice === null ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
                   <Sparkles className="h-4 w-4" />
                 )}
-                Upgrade to Pro — $
-                {discountedPrice % 1 === 0
-                  ? discountedPrice.toFixed(0)
-                  : discountedPrice.toFixed(2)}
-                /mo
-                <ArrowRight className="h-4 w-4" />
+                {proPrice === null || formattedDiscountedPrice === null ? (
+                  'Loading price...'
+                ) : (
+                  <>
+                    Upgrade to Pro — ${formattedDiscountedPrice}/mo
+                    <ArrowRight className="h-4 w-4" />
+                  </>
+                )}
               </button>
             )}
           </div>
@@ -505,7 +573,9 @@ export function PricingPage() {
             </p>
             <p className="mt-3 text-xs text-slate-500">
               Configured Price ID:{' '}
-              <code className="font-mono text-slate-700">{PADDLE_PRICE_ID}</code>
+              <code className="font-mono text-slate-700">
+                {activePriceId || PADDLE_PRICE_ID}
+              </code>
               {appliedCoupon ? ` · Coupon: ${appliedCoupon.code} (${appliedCoupon.discount_percent}% off)` : ''}
             </p>
 
