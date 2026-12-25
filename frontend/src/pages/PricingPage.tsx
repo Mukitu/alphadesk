@@ -428,10 +428,10 @@ export function PricingPage() {
             </Link>
             . Questions? Contact{' '}
             <a
-              href="mailto:support@mukisoft.tech"
+              href="mailto:contact@mukisoft.tech"
               className="font-medium text-indigo-600 hover:underline"
             >
-              support@mukisoft.tech
+              contact@mukisoft.tech
             </a>
             .
           </p>

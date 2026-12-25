@@ -685,7 +685,7 @@ async def get_public_settings() -> dict[str, Any]:
         "free_daily_analysis_limit": "3",
         "pro_monthly_price": "19",
         "maintenance_mode": "false",
-        "support_email": "support@mukisoft.tech",
+        "support_email": "contact@mukisoft.tech",
     }
     client = _get_supabase_client(admin=False)
     rows: list[dict[str, Any]] = []

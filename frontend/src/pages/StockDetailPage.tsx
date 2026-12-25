@@ -618,7 +618,7 @@ export function StockDetailPage({ health }: StockDetailPageProps) {
               description={
                 user && !quotaAllowed
                   ? isSuspended
-                    ? 'Your account is currently suspended. Contact support@mukisoft.tech for assistance.'
+                    ? 'Your account is currently suspended. Contact contact@mukisoft.tech for assistance.'
                     : `Daily free limit reached (${quotaUsed}/${quotaLimit}). Upgrade to AlphaDesk Pro for unlimited institutional analysis.`
                   : !user
                     ? `Sign in for ${quotaLimit} free full stock analyses every day — or upgrade to AlphaDesk Pro for unlimited ML breakout probabilities, full 20-indicator breakdowns, and risk sizing.`

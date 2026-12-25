@@ -190,7 +190,7 @@ values
     ('free_daily_analysis_limit', '3', 'Maximum unique full stock analyses per day for logged-in Free users'),
     ('pro_monthly_price', '19', 'AlphaDesk Pro monthly subscription price in USD'),
     ('maintenance_mode', 'false', 'Toggle platform-wide maintenance notice banner'),
-    ('support_email', 'support@mukisoft.tech', 'Primary customer support contact email')
+    ('support_email', 'contact@mukisoft.tech', 'Primary customer support contact email')
 on conflict (key) do nothing;
 
 -- ============================================================================

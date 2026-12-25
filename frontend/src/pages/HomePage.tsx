@@ -1,10 +1,11 @@
+import { useState } from 'react';
 import { Helmet } from 'react-helmet-async';
 import { Link } from 'react-router-dom';
 import { ArrowRight, BarChart3, ShieldCheck, Sparkles, Zap } from 'lucide-react';
 import { MarketSummaryStrip } from '../components/MarketSummaryStrip';
 import { ScreenerTable } from '../components/ScreenerTable';
 import { TickerSearch } from '../components/TickerSearch';
-import type { HealthResponse, StockRecord } from '../types/stock';
+import type { HealthResponse, SignalFilter, StockRecord } from '../types/stock';
 
 interface HomePageProps {
   stocks: StockRecord[];
@@ -44,10 +45,11 @@ export function HomePage({
   sectors,
   loading,
   source,
-  health,
+  health: _health,
   realtimeStatus,
   recentlyUpdated,
 }: HomePageProps) {
+  const [activeSignal, setActiveSignal] = useState<SignalFilter>('ALL');
   const appUrl = import.meta.env.VITE_APP_URL || 'https://alpha.mukisoft.tech';
 
   return (
@@ -131,8 +133,8 @@ export function HomePage({
       <div className="space-y-10 py-10 sm:py-12">
         <MarketSummaryStrip
           stocks={stocks}
-          health={health}
-          realtimeStatus={realtimeStatus}
+          activeSignal={activeSignal}
+          onSelectSignal={setActiveSignal}
         />
 
         <ScreenerTable
@@ -142,6 +144,8 @@ export function HomePage({
           source={source}
           realtimeStatus={realtimeStatus}
           recentlyUpdated={recentlyUpdated}
+          activeSignal={activeSignal}
+          onSignalChange={setActiveSignal}
         />
 
         {/* Institutional Methodology Pillars */}

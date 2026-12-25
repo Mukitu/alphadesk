@@ -432,7 +432,9 @@ export const ShareableReportCard = forwardRef<HTMLDivElement, ShareableReportCar
                     ML 5D +3% BREAKOUT
                   </div>
                   <div style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: '18px', fontWeight: 800, color: '#3730A3', marginTop: '1px' }}>
-                    {formatProbability(stock.ml_bullish_prob)}
+                    {stock.ml_bullish_prob !== null && Number.isFinite(stock.ml_bullish_prob)
+                      ? formatProbability(stock.ml_bullish_prob)
+                      : 'N/A'}
                   </div>
                 </div>
               </div>
@@ -654,8 +656,25 @@ export const ShareableReportCard = forwardRef<HTMLDivElement, ShareableReportCar
             }}
           >
             <div style={{ textAlign: 'right' }}>
+              <div
+                style={{
+                  display: 'inline-block',
+                  fontSize: '9px',
+                  fontWeight: 800,
+                  letterSpacing: '0.07em',
+                  textTransform: 'uppercase',
+                  color: '#4F46E5',
+                  backgroundColor: '#EEF2FF',
+                  border: '1px solid #C7D2FE',
+                  borderRadius: '999px',
+                  padding: '2px 8px',
+                  marginBottom: '4px',
+                }}
+              >
+                Free Live Terminal
+              </div>
               <div style={{ fontSize: '10.5px', fontWeight: 800, color: '#0F172A' }}>
-                Scan for Live Analysis
+                Scan to Unlock Live AI Verdict & 20 Indicators
               </div>
               <div style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: '9.5px', color: '#4F46E5', marginTop: '2px' }}>
                 {domain}/stock/{stock.ticker}

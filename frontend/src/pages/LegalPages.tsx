@@ -60,11 +60,11 @@ function LegalLayout({ title, subtitle, canonicalPath, children }: LegalLayoutPr
               </span>
             </div>
             <a
-              href="mailto:support@mukisoft.tech"
+              href="mailto:contact@mukisoft.tech"
               className="inline-flex shrink-0 items-center gap-1.5 font-semibold text-indigo-600 hover:underline"
             >
               <Mail className="h-3.5 w-3.5" />
-              support@mukisoft.tech
+              contact@mukisoft.tech
             </a>
           </div>
         </div>
@@ -140,8 +140,8 @@ export function TermsPage() {
         <h2>6. Contact</h2>
         <p>
           For legal inquiries or support, contact MukiSoft Technology at{' '}
-          <a href="mailto:support@mukisoft.tech" className="font-semibold text-indigo-600 hover:underline">
-            support@mukisoft.tech
+          <a href="mailto:contact@mukisoft.tech" className="font-semibold text-indigo-600 hover:underline">
+            contact@mukisoft.tech
           </a>
           .
         </p>
@@ -191,7 +191,7 @@ export function PrivacyPage() {
           <li>To authenticate your account and sync watchlists/alerts in real time.</li>
           <li>To enforce Free tier quotas and unlock AlphaDesk Pro entitlements.</li>
           <li>To deliver transactional emails (account verification, magic links, resets).</li>
-          <li>To respond to customer support requests at support@mukisoft.tech.</li>
+          <li>To respond to customer support requests at contact@mukisoft.tech.</li>
         </ul>
       </section>
 
@@ -210,8 +210,8 @@ export function PrivacyPage() {
         <p>
           You may request export, correction, or permanent deletion of your AlphaDesk account
           and associated personal data at any time by emailing{' '}
-          <a href="mailto:support@mukisoft.tech" className="font-semibold text-indigo-600 hover:underline">
-            support@mukisoft.tech
+          <a href="mailto:contact@mukisoft.tech" className="font-semibold text-indigo-600 hover:underline">
+            contact@mukisoft.tech
           </a>
           .
         </p>
@@ -241,8 +241,8 @@ export function RefundPage() {
         <h2>2. How to Request a Refund</h2>
         <p>
           Send an email to{' '}
-          <a href="mailto:support@mukisoft.tech" className="font-semibold text-indigo-600 hover:underline">
-            support@mukisoft.tech
+          <a href="mailto:contact@mukisoft.tech" className="font-semibold text-indigo-600 hover:underline">
+            contact@mukisoft.tech
           </a>{' '}
           from your registered AlphaDesk email address with your Paddle order number or invoice
           ID. Our team responds within 2 business days and coordinates the refund directly
@@ -256,7 +256,7 @@ export function RefundPage() {
           You can cancel your AlphaDesk Pro subscription at any time to prevent future monthly
           renewals. Cancellation stops the next billing cycle while preserving Pro access until
           the end of your current paid period. You may also cancel via the link in your Paddle
-          receipt email or by contacting support@mukisoft.tech.
+          receipt email or by contacting contact@mukisoft.tech.
         </p>
       </section>
 

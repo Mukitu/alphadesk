@@ -1,6 +1,6 @@
 export type SignalLabel = 'STRONG BUY' | 'BUY' | 'HOLD' | 'SELL' | 'STRONG SELL';
 
-export type SignalFilter = 'ALL' | 'STRONG BUY' | 'BUY' | 'NEUTRAL' | 'SELL';
+export type SignalFilter = 'ALL' | 'BULLISH' | 'STRONG BUY' | 'BUY' | 'NEUTRAL' | 'SELL';
 
 export type StockSortField =
   | 'confluence_score'
