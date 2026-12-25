@@ -131,6 +131,9 @@ def _load_ml_model() -> None:
         return
 
     try:
+        # Ensure custom ensemble class module is registered before joblib.load
+        import backend.ml.ensemble  # noqa: F401
+
         model = joblib.load(MODEL_PATH)
         metadata: dict[str, Any] | None = None
         features = FEATURE_COLUMNS
@@ -279,14 +282,35 @@ def _safe_num(val: Any, decimals: int = 4) -> float | None:
     return round(num, decimals)
 
 
-def _predict_breakout_prob(ind_df: pd.DataFrame) -> float | None:
+def _predict_breakout_prob(ind_df: pd.DataFrame, ticker: str | None = None) -> float | None:
     model = _MODEL_STATE.get("model")
-    if model is None:
-        return None
-    features = _MODEL_STATE.get("features") or FEATURE_COLUMNS
-    feat_row = ind_df.iloc[[-1]][features].replace([np.inf, -np.inf], np.nan).fillna(0.0)
-    prob = float(model.predict_proba(feat_row)[0, 1])
-    return round(max(0.0, min(1.0, prob)), 4)
+    if model is not None:
+        features = _MODEL_STATE.get("features") or FEATURE_COLUMNS
+        missing = [c for c in features if c not in ind_df.columns]
+        if not missing:
+            feat_row = ind_df.iloc[[-1]][features].replace([np.inf, -np.inf], np.nan).fillna(0.0)
+            prob = float(model.predict_proba(feat_row)[0, 1])
+            return round(max(0.0, min(1.0, prob)), 4)
+
+    # Graceful fallback: read pre-computed ml_bullish_prob from Supabase public.stocks
+    if ticker:
+        client = _get_supabase_client(admin=False)
+        if client is not None:
+            try:
+                resp = (
+                    client.table("stocks")
+                    .select("ml_bullish_prob")
+                    .eq("ticker", ticker)
+                    .limit(1)
+                    .execute()
+                )
+                if resp.data and resp.data[0].get("ml_bullish_prob") is not None:
+                    prob = float(resp.data[0]["ml_bullish_prob"])
+                    if math.isfinite(prob):
+                        return round(max(0.0, min(1.0, prob)), 4)
+            except Exception as exc:
+                logger.warning("Supabase ml_bullish_prob fallback failed for %s: %s", ticker, exc)
+    return None
 
 
 def _build_live_stock_analysis(ticker: str, period: str = "1y") -> dict[str, Any]:
@@ -317,7 +341,7 @@ def _build_live_stock_analysis(ticker: str, period: str = "1y") -> dict[str, Any
 
     indicators = extract_latest_indicators(ind_df)
     confluence_score, breakdown = compute_confluence_score(ind_df)
-    ml_bullish_prob = _predict_breakout_prob(ind_df)
+    ml_bullish_prob = _predict_breakout_prob(ind_df, ticker=ticker)
     signal_label = classify_signal(confluence_score, ml_bullish_prob)
 
     meta = get_stock_meta(ticker)
@@ -468,7 +492,7 @@ def _build_live_stock_analysis(ticker: str, period: str = "1y") -> dict[str, Any
         },
         "indicators": indicators,
         "executive_summary": executive_summary,
-        "model_loaded": _MODEL_STATE.get("model") is not None,
+        "model_loaded": _MODEL_STATE.get("model") is not None or ml_bullish_prob is not None,
         "period": period,
         "ohlcv": series,
         "updated_at": datetime.now(timezone.utc).isoformat(),

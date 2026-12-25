@@ -16,8 +16,9 @@ env/
 .mypy_cache/
 .ruff_cache/
 
-# Trained ML Artifacts (remove line below if you want to commit trained models)
+# Trained ML Artifacts (track production model only)
 backend/ml/models/*.pkl
+!backend/ml/models/alphadesk_xgb.pkl
 backend/ml/models/*.joblib
 
 # Node / Frontend (Prompt 2)
