@@ -147,7 +147,12 @@ def analyze_single_stock(
         prob = float(model.predict_proba(feat_row)[0, 1])
         ml_bullish_prob = round(max(0.0, min(1.0, prob)), 4)
 
-    signal_label = classify_signal(confluence_score, ml_bullish_prob)
+    signal_label = classify_signal(
+        confluence_score,
+        ml_bullish_prob,
+        indicators=indicators,
+        current_price=current_price,
+    )
     summary = build_executive_summary(
         ticker=meta["ticker"],
         company_name=meta["company_name"],

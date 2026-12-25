@@ -316,15 +316,11 @@ export function ScreenerTable({
                 </span>
               </div>
               <p className="mt-1 text-xs text-slate-500">
-                Showing{' '}
+                Showing top{' '}
                 <span className="tabular-nums-mono font-semibold text-slate-700">
                   {filteredStocks.length}
                 </span>{' '}
-                of{' '}
-                <span className="tabular-nums-mono font-semibold text-slate-700">
-                  {stocks.length}
-                </span>{' '}
-                tracked equities
+                tracked equities · Search any US ticker (⌘K) for live instant analysis
                 {latestSync ? ` · Updated ${formatRelativeTime(latestSync)}` : ''}
               </p>
             </div>

@@ -3,6 +3,7 @@ import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { HelmetProvider } from 'react-helmet-async';
 import { Footer } from './components/Footer';
 import { Navbar } from './components/Navbar';
+import { ScrollToTop } from './components/ScrollToTop';
 import { AuthProvider } from './context/AuthContext';
 import { UNIVERSE_FALLBACK_STOCKS, UNIVERSE_SECTORS } from './data/universeFallback';
 import { getHealth, getStocks } from './lib/api';
@@ -160,6 +161,7 @@ export default function App() {
     <HelmetProvider>
       <AuthProvider>
         <BrowserRouter>
+          <ScrollToTop />
           <AppShell />
         </BrowserRouter>
       </AuthProvider>

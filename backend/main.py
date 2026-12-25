@@ -342,7 +342,12 @@ def _build_live_stock_analysis(ticker: str, period: str = "1y") -> dict[str, Any
     indicators = extract_latest_indicators(ind_df)
     confluence_score, breakdown = compute_confluence_score(ind_df)
     ml_bullish_prob = _predict_breakout_prob(ind_df, ticker=ticker)
-    signal_label = classify_signal(confluence_score, ml_bullish_prob)
+    signal_label = classify_signal(
+        confluence_score,
+        ml_bullish_prob,
+        indicators=indicators,
+        current_price=current_price,
+    )
 
     meta = get_stock_meta(ticker)
     company_name = meta["company_name"] if meta else ticker
@@ -1380,6 +1385,8 @@ async def generate_stock_ai_brief(
 
     ind = analysis["indicators"]
     lvl = analysis["levels"]
+    quant_signal = str(analysis.get("signal_label") or "HOLD").upper().strip()
+    authoritative_verdict = "HOLD / WAIT" if quant_signal == "HOLD" else quant_signal
     ml_prob_pct = (
         f"{analysis['ml_bullish_prob'] * 100:.1f}%"
         if analysis.get("ml_bullish_prob") is not None
@@ -1389,22 +1396,23 @@ async def generate_stock_ai_brief(
     system_prompt = (
         "You are a senior quantitative equity strategist at an institutional research desk. "
         "Respond ONLY with a valid JSON object using exactly these keys: "
-        '"verdict" (must be one of: "STRONG BUY", "BUY", "HOLD / WAIT", "SELL", "STRONG SELL"), '
-        '"action_headline" (max 14 words, crisp actionable level to watch), '
+        f'"verdict" (MUST be EXACTLY "{authoritative_verdict}" to match the authoritative quantitative signal badge), '
+        '"action_headline" (max 14 words, crisp actionable level to watch aligned with the authoritative verdict), '
         '"entry_zone" (formatted USD range string like "$132.50 – $135.20"), '
         '"stop_loss" (formatted USD price string like "$129.80"), '
         '"target_1" (formatted USD price string matching Resistance R1 or logical level), '
         '"target_2" (formatted USD price string matching Resistance R2 or logical level), '
-        '"ai_summary" (3 to 4 concise institutional sentences citing actual indicators and levels), '
-        '"risk_note" (1 concise risk caveat ending with "For educational purposes only — not financial advice."). '
-        "Stay objective, data-driven, and never promise guaranteed returns."
+        '"ai_summary" (3 to 4 concise institutional sentences citing actual indicators and levels, consistent with the verdict), '
+        '"risk_note" (1 concise risk caveat noting any low volume or low ML breakout odds if applicable, ending with "For educational purposes only — not financial advice."). '
+        "Stay objective, data-driven, and never contradict the authoritative verdict."
     )
 
     user_prompt = (
         f"Ticker: {analysis['ticker']} ({analysis['company_name']})\n"
         f"Sector: {analysis['sector']} | Industry: {analysis['industry']}\n"
+        f"Authoritative Base Verdict (quant_signal): {authoritative_verdict}\n"
         f"Spot Price: ${analysis['current_price']:,.2f} | 1D Change: {analysis['change_percent']:+.2f}%\n"
-        f"Confluence Score: {analysis['confluence_score']}/100 | Quantitative Signal: {analysis['signal_label']}\n"
+        f"Confluence Score: {analysis['confluence_score']}/100 | Quantitative Signal: {quant_signal}\n"
         f"ML 5-Day +3% Breakout Probability: {ml_prob_pct}\n"
         f"RSI(14): {ind.get('rsi_14', 0):.1f} | MACD: {ind.get('macd', 0):.3f} | "
         f"Signal: {ind.get('macd_signal', 0):.3f} | Hist: {ind.get('macd_hist', 0):+.3f}\n"
@@ -1413,7 +1421,7 @@ async def generate_stock_ai_brief(
         f"EMA20: ${ind.get('ema_20', 0):.2f} | EMA50: ${ind.get('ema_50', 0):.2f} | EMA200: ${ind.get('ema_200', 0):.2f}\n"
         f"Key Floor Levels -> Support S2: ${lvl['support_s2']:.2f} | Support S1: ${lvl['support_s1']:.2f} | "
         f"Pivot: ${lvl['pivot_point']:.2f} | Resistance R1: ${lvl['resistance_r1']:.2f} | Resistance R2: ${lvl['resistance_r2']:.2f}\n"
-        "Generate the structured institutional verdict JSON."
+        "Generate the structured institutional verdict JSON using the exact authoritative verdict."
     )
 
     candidate_models = list(
@@ -1462,12 +1470,8 @@ async def generate_stock_ai_brief(
 
         parsed = json.loads(raw_content)
 
-        verdict_raw = str(parsed.get("verdict") or "").upper().strip()
-        if verdict_raw == "HOLD":
-            verdict_raw = "HOLD / WAIT"
-        if verdict_raw not in _ALLOWED_VERDICTS:
-            fallback_sig = str(analysis.get("signal_label") or "HOLD").upper()
-            verdict_raw = "HOLD / WAIT" if fallback_sig == "HOLD" else fallback_sig
+        # Enforce authoritative quantitative signal consistency across Screener, AI card & PDF/PNG
+        verdict_raw = authoritative_verdict if authoritative_verdict in _ALLOWED_VERDICTS else "HOLD / WAIT"
 
         result = {
             "ticker": analysis["ticker"],

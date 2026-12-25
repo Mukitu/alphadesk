@@ -478,22 +478,54 @@ def compute_confluence_score(df: pd.DataFrame) -> tuple[int, dict[str, float]]:
     return total, breakdown
 
 
-def classify_signal(confluence_score: int, ml_bullish_prob: float | None = None) -> str:
-    """Map Confluence Score (and optional ML breakout probability) to a signal label."""
-    if ml_bullish_prob is not None and math.isfinite(ml_bullish_prob):
-        blended = (0.65 * confluence_score) + (0.35 * ml_bullish_prob * 100.0)
-    else:
-        blended = float(confluence_score)
+def classify_signal(
+    confluence_score: int,
+    ml_bullish_prob: float | None = None,
+    indicators: dict[str, float] | None = None,
+    current_price: float | None = None,
+) -> str:
+    """Authoritative AlphaDesk signal classification shared by Screener, API, and Groq AI.
 
-    if blended >= 74.0:
-        return "STRONG BUY"
-    if blended >= 58.0:
+    Rules:
+      - STRONG BUY: Confluence >= 82 AND (ML Breakout Prob >= 35% OR strong EMA 20/50/200
+                    uptrend alignment with RSI 45-68)
+      - BUY:        Confluence >= 68 (and not meeting Strong Buy)
+      - HOLD:       Confluence 45-67 (displayed as Neutral / HOLD / WAIT)
+      - SELL:       Confluence < 45
+    """
+    score = int(confluence_score)
+    if score >= 82:
+        ml_ok = (
+            ml_bullish_prob is not None
+            and math.isfinite(ml_bullish_prob)
+            and ml_bullish_prob >= 0.35
+        )
+        trend_ok = False
+        if indicators is not None and current_price is not None and current_price > 0:
+            ema_20 = indicators.get("ema_20")
+            ema_50 = indicators.get("ema_50")
+            ema_200 = indicators.get("ema_200")
+            rsi = indicators.get("rsi_14")
+            if (
+                ema_20 is not None
+                and ema_50 is not None
+                and ema_200 is not None
+                and rsi is not None
+            ):
+                trend_ok = (
+                    current_price > ema_20
+                    and current_price > ema_50
+                    and current_price > ema_200
+                    and 45.0 <= rsi <= 68.0
+                )
+        if ml_ok or trend_ok:
+            return "STRONG BUY"
         return "BUY"
-    if blended >= 42.0:
+    if score >= 68:
+        return "BUY"
+    if score >= 45:
         return "HOLD"
-    if blended >= 28.0:
-        return "SELL"
-    return "STRONG SELL"
+    return "SELL"
 
 
 def build_executive_summary(
