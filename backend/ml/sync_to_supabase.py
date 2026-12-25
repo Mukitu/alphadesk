@@ -1,14 +1,14 @@
-"""AlphaDesk Supabase Sync Job — Score top 50 US stocks & upsert to public.stocks.
+"""AlphaDesk Supabase Sync Job — Score top 100 US stocks & upsert to public.stocks.
 
 Loads the trained calibrated ensemble (backend/ml/models/alphadesk_xgb.pkl),
 fetches recent daily OHLCV data for the universe plus SPY/QQQ macro benchmarks,
 computes all 20 indicators, lag/momentum + regime features, Confluence Score,
 ML 5-day breakout probability, signal label, S/R levels, pivot point, and
 executive summary, then upserts into Supabase `stocks` and logs a summary row
-to `public.model_runs`.
+to `public.model_runs`. Also prunes stale model_runs (>30) and orphaned stocks.
 
 Usage:
-  python -m backend.ml.sync_to_supabase
+  python -m backend.ml.sync_to_supabase --skip-model-run --batch-size 25
   python -m backend.ml.sync_to_supabase --tickers AAPL,NVDA,MSFT --dry-run
 """
 
@@ -213,6 +213,73 @@ def _record_model_run(client: Any, model_meta: dict[str, Any], synced_count: int
         logger.warning("Failed to insert into public.model_runs: %s", exc)
 
 
+def _cleanup_stale_rows(client: Any, valid_tickers: set[str], keep_model_runs: int = 30) -> tuple[int, int]:
+    """Keep Supabase storage lean: retain latest `keep_model_runs` and prune orphaned stocks."""
+    pruned_runs = 0
+    pruned_stocks = 0
+
+    # 1. Prune public.model_runs older than the latest N runs
+    try:
+        mr_resp = (
+            client.table("model_runs")
+            .select("id,trained_at")
+            .order("trained_at", desc=True)
+            .execute()
+        )
+        mr_rows = list(mr_resp.data or [])
+        stale_ids = [row["id"] for row in mr_rows[keep_model_runs:] if row.get("id")]
+        for start in range(0, len(stale_ids), 50):
+            batch = stale_ids[start : start + 50]
+            client.table("model_runs").delete().in_("id", batch).execute()
+            pruned_runs += len(batch)
+    except Exception as exc:
+        logger.warning("Could not prune stale model_runs: %s", exc)
+
+    # 2. Prune orphaned tickers in public.stocks (never remove watchlisted/alerted tickers)
+    protected_tickers: set[str] = set()
+    try:
+        wl_resp = client.table("watchlists").select("ticker").execute()
+        for row in wl_resp.data or []:
+            if row.get("ticker"):
+                protected_tickers.add(str(row["ticker"]).upper().strip())
+    except Exception as exc:
+        logger.warning("Could not inspect watchlists before stock cleanup (%s); skipping orphan cleanup.", exc)
+        logger.info("Cleanup summary: pruned %d old model_runs, 0 orphaned stocks.", pruned_runs)
+        return pruned_runs, pruned_stocks
+
+    try:
+        al_resp = client.table("price_alerts").select("ticker").execute()
+        for row in al_resp.data or []:
+            if row.get("ticker"):
+                protected_tickers.add(str(row["ticker"]).upper().strip())
+    except Exception as exc:
+        logger.warning("Could not inspect price_alerts before stock cleanup (%s); skipping orphan cleanup.", exc)
+        logger.info("Cleanup summary: pruned %d old model_runs, 0 orphaned stocks.", pruned_runs)
+        return pruned_runs, pruned_stocks
+
+    try:
+        st_resp = client.table("stocks").select("ticker").execute()
+        all_db_tickers = [str(row["ticker"]).upper().strip() for row in (st_resp.data or []) if row.get("ticker")]
+        orphan_tickers = [
+            t for t in all_db_tickers if t not in valid_tickers and t not in protected_tickers
+        ]
+        for start in range(0, len(orphan_tickers), 50):
+            batch = orphan_tickers[start : start + 50]
+            client.table("stocks").delete().in_("ticker", batch).execute()
+            pruned_stocks += len(batch)
+    except Exception as exc:
+        logger.warning("Could not prune orphaned stocks: %s", exc)
+
+    logger.info(
+        "Cleanup summary: pruned %d old model_runs (kept latest %d), %d orphaned stocks (protected %d user-referenced tickers).",
+        pruned_runs,
+        keep_model_runs,
+        pruned_stocks,
+        len(protected_tickers),
+    )
+    return pruned_runs, pruned_stocks
+
+
 def sync_stocks(
     tickers: list[str] | None = None,
     batch_size: int = 25,
@@ -293,7 +360,10 @@ def sync_stocks(
         return records
 
     supabase_url = os.getenv("SUPABASE_URL", "").strip()
-    service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    service_key = (
+        os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+        or os.getenv("SUPABASE_KEY", "").strip()
+    )
     anon_key = os.getenv("SUPABASE_ANON_KEY", "").strip()
     active_key = service_key or anon_key
 
@@ -309,9 +379,11 @@ def sync_stocks(
     from supabase import create_client
 
     client = create_client(supabase_url, active_key)
+    upserted_count = 0
     for start in range(0, len(records), batch_size):
         chunk = records[start : start + batch_size]
         client.table("stocks").upsert(chunk, on_conflict="ticker").execute()
+        upserted_count += len(chunk)
         logger.info(
             "Upserted batch %d..%d to Supabase public.stocks.",
             start + 1,
@@ -320,6 +392,22 @@ def sync_stocks(
 
     if not skip_model_run:
         _record_model_run(client, model_meta, len(records))
+
+    pruned_runs = 0
+    pruned_stocks = 0
+    if tickers is None and service_key:
+        pruned_runs, pruned_stocks = _cleanup_stale_rows(
+            client,
+            valid_tickers=set(target_tickers),
+            keep_model_runs=30,
+        )
+
+    logger.info(
+        "Sync complete: %d rows upserted to public.stocks | %d old model_runs cleaned | %d orphaned stocks cleaned.",
+        upserted_count,
+        pruned_runs,
+        pruned_stocks,
+    )
 
     return records
 
@@ -330,7 +418,7 @@ def parse_args() -> argparse.Namespace:
         "--tickers",
         type=str,
         default="",
-        help="Comma-separated ticker subset (defaults to all 50 universe stocks)",
+        help="Comma-separated ticker subset (defaults to all 100 universe stocks)",
     )
     parser.add_argument("--batch-size", type=int, default=25, help="Supabase upsert batch size")
     parser.add_argument("--dry-run", action="store_true", help="Compute signals without writing to DB")

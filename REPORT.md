@@ -11,15 +11,15 @@
 
 ## 1. Overall Launch & Marketing Readiness Score
 
-### **Overall Launch & Marketing Readiness: 86% / 100%** *(was 79%, **+7 pts**; originally 68%, **+18 pts**)*
+### **Overall Launch & Marketing Readiness: 87% / 100%** *(was 86%; originally 68%, **+19 pts**)*
 *(Weighted: Technical 30% · Billing 25% · UI/Trust 20% · Marketing 25%)*
 
 | Bucket | Initial | Prev | **Now** | Honest Assessment |
 |---|---:|---:|---:|---|
-| **Technical & Backend Stability** | 74% | 88% | **89%** | Fail-closed webhook, JWT anti-IDOR, LLM rate-limiter, ProGate fetch guard, SQL trigger hardening, `subscription_id` lookup, and `adjustment.created` handling verified. Remaining: manual SQL apply, daily cron, `1.6 MB` bundle. |
-| **Monetization & Billing** | 68% | 82% | **90%** | Full Paddle lifecycle simulated via `TestClient` with 0 real DB pollution (`ALL_WEBHOOK_SIMULATIONS_PASS`). Post-checkout redirect + `/dashboard?upgraded=true` welcome banner fixed. Remaining: set `PADDLE_WEBHOOK_SECRET` on Render (fail-closed) & run 1 real card test when available. |
-| **UI/UX, Brand & Trust** | 82% | 91% | **93%** | Crisp `1200×630` `og-image.png` rendered & verified, zero `$19/mo` hardcodes, zero `"Groq AI"` leaks, Candlestick/Line chart, mobile 375px polish, Legal pages (`contact@mukisoft.tech`). Remaining: `universeFallback.ts` 50→100, code-splitting. |
-| **Marketing & Conversion Readiness** | 48% | 56% | **72%** | `sitemap.xml` (105 URLs) + branded `og:image`/`twitter:image` live + dynamic pricing + paywall leak closed. Remaining paid-ad blocker: **Analytics / Ad Pixels (GA4 / PostHog / Meta / LinkedIn / X)**. |
+| **Technical & Backend Stability** | 74% | 89% | **92%** | Fail-closed webhook, JWT anti-IDOR, LLM rate-limiter, ProGate fetch guard, SQL trigger hardening, `adjustment.created` handling, **plus automated weekday 100-stock sync & storage cleanup**. Remaining: manual SQL apply, Render env secret, `1.6 MB` bundle. |
+| **Monetization & Billing** | 68% | 90% | **90%** | Full Paddle lifecycle simulated via `TestClient` with 0 real DB pollution (`ALL_WEBHOOK_SIMULATIONS_PASS`). Post-checkout redirect + `/dashboard?upgraded=true` welcome banner fixed. Remaining: set `PADDLE_WEBHOOK_SECRET` on Render & 1 real card test when available. |
+| **UI/UX, Brand & Trust** | 82% | 93% | **93%** | Crisp `1200×630` `og-image.png` rendered & verified, zero `$19/mo` hardcodes, zero `"Groq AI"` leaks, Candlestick/Line chart, mobile 375px polish, Legal pages (`contact@mukisoft.tech`). Remaining: `universeFallback.ts` 50→100, code-splitting. |
+| **Marketing & Conversion Readiness** | 48% | 72% | **74%** | `sitemap.xml` (105 URLs) + branded `og:image`/`twitter:image` + fresh daily post-market scores + dynamic pricing + paywall leak closed. Remaining paid-ad blocker: **Analytics / Ad Pixels (GA4 / PostHog / Meta / LinkedIn / X)**. |
 
 ---
 
@@ -54,20 +54,36 @@ Executed in-memory via FastAPI `TestClient` against `POST /api/webhooks/paddle` 
 
 ---
 
-## 4. Final GO / NO-GO Verdict
+## 4. Automated Daily Sync & Supabase Storage Hygiene
 
-| Channel | Verdict | Notes |
-|---|---|---|
-| **Soft Beta / Organic Share** | **GO** | After applying the Supabase SQL patch + setting `PADDLE_WEBHOOK_SECRET` on Render + redeploying Render & Vercel. |
-| **Paid Ads (Facebook / LinkedIn / X)** | **CONDITIONAL / NO-GO** | Link previews & billing logic are ready — install **GA4/PostHog + Ad Pixels** first so you don't fly blind on ad spend. |
+- **GitHub Actions Workflow:** [`.github/workflows/daily-sync.yml`](.github/workflows/daily-sync.yml) — `YAML_OK` verified.
+  - Schedule: `cron: '0 22 * * 1-5'` (**22:00 UTC = 5:00 PM US Eastern / 4:00 AM Bangladesh Time, Mon–Fri**).
+  - Manual trigger: `workflow_dispatch` enabled.
+  - Runtime: Python `3.12` + pip cache running `python -m backend.ml.sync_to_supabase --skip-model-run --batch-size 25`.
+  - Secrets: reads `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and optional `SUPABASE_KEY` from GitHub Repository Secrets (zero hardcoded keys).
+- **Lean Storage Auto-Cleanup (`backend/ml/sync_to_supabase.py`):**
+  - `public.stocks` strictly upserts on `ticker` (always bounded at 100 universe rows).
+  - `_cleanup_stale_rows()` retains only the latest **30 `model_runs`** and removes orphaned `public.stocks` rows no longer in the universe while **protecting** any ticker referenced in `watchlists` or `price_alerts` (`CLEANUP_TEST_OK`).
 
 ---
 
-## 5. Remaining Manual & Growth Checklist
+## 5. Final GO / NO-GO Summary Template
 
-1. **Supabase SQL Editor (2 min):** Paste & run the updated `protect_profile_billing_fields()` and `auto_promote_super_admin()` functions from `supabase/schema_v2.sql`.
-2. **Render Env (2 min):** Set `PADDLE_WEBHOOK_SECRET` (currently `EMPTY` locally), confirm `PADDLE_API_KEY`, `PADDLE_PRICE_ID`, `GROQ_API_KEY`, and `ALLOWED_ORIGINS=https://alpha.mukisoft.tech` — then redeploy Render & Vercel.
-3. **Analytics & Ad Pixels (30 min):** Add GA4 or PostHog + Meta/LinkedIn/X pixels tracking `signup`, `quota_exhausted`, `pricing_view`, `coupon_applied`, `checkout_opened`, and `purchase`.
-4. **Automate Daily Sync (10 min):** Weekday GitHub Actions / Render cron executing `python -m backend.ml.sync_to_supabase --skip-model-run --batch-size 25` at 5:00 PM ET.
+| Gate | Status | Notes |
+|---|---|---|
+| **Core SaaS & ML Screener (100 US Stocks)** | **GO** | 100/100 live stocks synced, unified signals, Candlestick chart, daily cron ready |
+| **Security & Billing Simulation** | **GO (code)** | Fail-closed webhook, JWT anti-IDOR, rate-limit, full lifecycle simulated (`ALL_WEBHOOK_SIMULATIONS_PASS`) |
+| **Social Previews & SEO** | **GO** | `1200×630` `og-image.png`, `twitter:image`, `105`-URL `sitemap.xml`, `robots.txt` |
+| **Soft Beta / Organic Launch** | **GO** *(after 3 one-time secrets/SQL steps)* | Add 2 GitHub Secrets + `PADDLE_WEBHOOK_SECRET` on Render + SQL trigger patch |
+| **Paid Ads (Facebook / LinkedIn / X)** | **NO-GO (Hold)** | Install **GA4/PostHog + Ad Pixels** first so ad spend has attribution & retargeting |
+
+---
+
+## 6. Remaining Manual & Growth Checklist
+
+1. **GitHub Secrets (1 min):** Add **`SUPABASE_URL`** and **`SUPABASE_SERVICE_ROLE_KEY`** in GitHub → Settings → Secrets and variables → Actions.
+2. **Supabase SQL Editor (2 min):** Paste & run the updated `protect_profile_billing_fields()` and `auto_promote_super_admin()` functions from `supabase/schema_v2.sql`.
+3. **Render Env (2 min):** Set `PADDLE_WEBHOOK_SECRET` (currently `EMPTY` locally), confirm `PADDLE_API_KEY`, `PADDLE_PRICE_ID`, `GROQ_API_KEY`, and `ALLOWED_ORIGINS=https://alpha.mukisoft.tech` — then redeploy Render & Vercel.
+4. **Analytics & Ad Pixels (30 min):** Add GA4 or PostHog + Meta/LinkedIn/X pixels tracking `signup`, `quota_exhausted`, `pricing_view`, `coupon_applied`, `checkout_opened`, and `purchase`.
 5. **Key Rotation & Persistent Webhook Log (Before Scaling):** Rotate dev-shared API keys and persist processed `event_id`s in a Supabase table (currently in-memory, resets on restart).
 6. **Optional Performance/ML Polish:** `React.lazy()` code-splitting for the `1.6 MB` JS bundle, expand `universeFallback.ts` to 100 tickers, and retrain ML ensemble on all 100 stocks (`v2.0.0` was trained on 50).
