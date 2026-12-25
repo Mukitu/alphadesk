@@ -168,6 +168,45 @@ export async function consumeQuotaRemote(userId: string): Promise<{
   };
 }
 
+// --- User Subscription & Auto-Renewal Management (Paddle API) ---
+
+export interface SubscriptionStatusResponse {
+  has_subscription: boolean;
+  subscription_id: string | null;
+  status: string;
+  next_billed_at: string | null;
+  auto_renew: boolean;
+}
+
+export async function getSubscriptionStatus(): Promise<SubscriptionStatusResponse> {
+  const response = await fetch(`${API_BASE_URL}/api/subscription/status`, {
+    method: 'GET',
+    headers: await buildAdminHeaders(),
+  });
+  if (!response.ok) throw await parseError(response, 'Failed to load subscription status');
+  return (await response.json()) as SubscriptionStatusResponse;
+}
+
+export async function toggleSubscriptionAutoRenew(autoRenew: boolean): Promise<{
+  status: string;
+  auto_renew: boolean;
+  next_billed_at: string | null;
+  message: string;
+}> {
+  const response = await fetch(`${API_BASE_URL}/api/subscription/toggle-auto-renew`, {
+    method: 'POST',
+    headers: await buildAdminHeaders(true),
+    body: JSON.stringify({ auto_renew: autoRenew }),
+  });
+  if (!response.ok) throw await parseError(response, 'Failed to update auto-renewal');
+  return (await response.json()) as {
+    status: string;
+    auto_renew: boolean;
+    next_billed_at: string | null;
+    message: string;
+  };
+}
+
 // --- Admin Endpoints (Pure Supabase Session JWT Auth) ---
 
 export interface AdminBootstrapPayload {

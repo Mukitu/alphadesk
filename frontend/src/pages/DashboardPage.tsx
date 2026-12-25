@@ -8,6 +8,8 @@ import {
   Bookmark,
   CheckCircle2,
   ChevronRight,
+  CreditCard,
+  Loader2,
   Plus,
   RefreshCw,
   Sparkles,
@@ -17,6 +19,11 @@ import { ScoreBar } from '../components/ScoreBar';
 import { SignalBadge } from '../components/SignalBadge';
 import { useAuth } from '../context/AuthContext';
 import { UNIVERSE_FALLBACK_STOCKS } from '../data/universeFallback';
+import {
+  getSubscriptionStatus,
+  toggleSubscriptionAutoRenew,
+  type SubscriptionStatusResponse,
+} from '../lib/api';
 import {
   cn,
   formatPercent,
@@ -45,6 +52,11 @@ export function DashboardPage({ stocks }: DashboardPageProps) {
   const [alertCondition, setAlertCondition] = useState<'above' | 'below'>('above');
   const [alertPrice, setAlertPrice] = useState('');
   const [creatingAlert, setCreatingAlert] = useState(false);
+
+  // Paddle subscription & auto-renewal state
+  const [subStatus, setSubStatus] = useState<SubscriptionStatusResponse | null>(null);
+  const [loadingSub, setLoadingSub] = useState(false);
+  const [togglingAutoRenew, setTogglingAutoRenew] = useState(false);
 
   const tickerCatalog = stocks.length > 0 ? stocks : UNIVERSE_FALLBACK_STOCKS;
 
@@ -82,6 +94,16 @@ export function DashboardPage({ stocks }: DashboardPageProps) {
     if (!user) return;
     void loadWorkspace();
 
+    if (profile?.paddle_subscription_id) {
+      setLoadingSub(true);
+      void getSubscriptionStatus()
+        .then((res) => setSubStatus(res))
+        .catch(() => setSubStatus(null))
+        .finally(() => setLoadingSub(false));
+    } else {
+      setSubStatus(null);
+    }
+
     const unsubscribe = subscribeToPriceAlerts(user.id, (payload) => {
       if (payload.eventType === 'INSERT' && payload.new) {
         setAlerts((prev) => {
@@ -101,7 +123,34 @@ export function DashboardPage({ stocks }: DashboardPageProps) {
     });
 
     return () => unsubscribe();
-  }, [user, loadWorkspace]);
+  }, [user, profile?.paddle_subscription_id, loadWorkspace]);
+
+  const handleToggleAutoRenew = async () => {
+    if (!subStatus || togglingAutoRenew) return;
+    const targetAutoRenew = !subStatus.auto_renew;
+    setTogglingAutoRenew(true);
+    setErrorMsg(null);
+    try {
+      const res = await toggleSubscriptionAutoRenew(targetAutoRenew);
+      setSubStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: res.status,
+              auto_renew: res.auto_renew,
+              next_billed_at: res.next_billed_at ?? prev.next_billed_at,
+            }
+          : prev,
+      );
+      showToast(res.message);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Could not update auto-renewal setting.',
+      );
+    } finally {
+      setTogglingAutoRenew(false);
+    }
+  };
 
   const showToast = (msg: string) => {
     setFeedback(msg);
@@ -299,6 +348,84 @@ export function DashboardPage({ stocks }: DashboardPageProps) {
               </p>
             </div>
           </div>
+
+          {/* Subscription & Auto-Renewal Control (only shown for Paddle subscribers) */}
+          {profile?.paddle_subscription_id && (
+            <div className="mt-4 flex flex-col gap-3 rounded-xl border border-indigo-100 bg-indigo-50/40 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-3">
+                <span className="mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-indigo-200 bg-white text-indigo-600">
+                  <CreditCard className="h-4 w-4" />
+                </span>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-xs font-bold text-slate-900">
+                      Monthly Auto-Renewal
+                    </p>
+                    {loadingSub ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                        <Loader2 className="h-3 w-3 animate-spin" /> Checking Paddle...
+                      </span>
+                    ) : subStatus ? (
+                      <span
+                        className={cn(
+                          'rounded-full border px-2 py-0.5 font-mono text-[10px] font-bold uppercase',
+                          subStatus.auto_renew
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                            : 'border-amber-200 bg-amber-50 text-amber-700',
+                        )}
+                      >
+                        {subStatus.auto_renew ? 'ON' : 'OFF'}
+                      </span>
+                    ) : null}
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-600">
+                    {subStatus?.auto_renew
+                      ? 'Auto-renews monthly via Paddle'
+                      : 'Ends at current billing period (no further charges)'}
+                    {subStatus?.next_billed_at && (
+                      <span className="tabular-nums-mono text-slate-500">
+                        {' '}
+                        · {subStatus.auto_renew ? 'Next bill' : 'Access until'}{' '}
+                        {new Date(subStatus.next_billed_at).toLocaleDateString('en-US', {
+                          month: 'short',
+                          day: 'numeric',
+                          year: 'numeric',
+                        })}
+                      </span>
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 self-end sm:self-auto">
+                <Link
+                  to="/pricing"
+                  className="text-xs font-medium text-indigo-700 hover:underline"
+                >
+                  View Plans
+                </Link>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(subStatus?.auto_renew)}
+                  aria-label="Toggle monthly auto-renewal"
+                  disabled={loadingSub || !subStatus || togglingAutoRenew}
+                  onClick={() => void handleToggleAutoRenew()}
+                  className={cn(
+                    'relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500/30 disabled:cursor-not-allowed disabled:opacity-50',
+                    subStatus?.auto_renew ? 'bg-emerald-600' : 'bg-slate-300',
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform',
+                      subStatus?.auto_renew ? 'translate-x-5' : 'translate-x-0',
+                    )}
+                  />
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
         {errorMsg && (

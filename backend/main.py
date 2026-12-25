@@ -258,6 +258,10 @@ class WatchlistToggleRequest(BaseModel):
     ticker: str = Field(..., min_length=1, max_length=10)
 
 
+class ToggleAutoRenewRequest(BaseModel):
+    auto_renew: bool
+
+
 # ---------------------------------------------------------------------------
 # Helper Functions
 # ---------------------------------------------------------------------------
@@ -1614,6 +1618,195 @@ async def paddle_webhook(
         "is_pro": is_pro,
         "subscription_status": sub_status,
     }
+
+
+# ---------------------------------------------------------------------------
+# Authenticated User Subscription & Auto-Renewal Management (Paddle API)
+# ---------------------------------------------------------------------------
+
+
+def _verify_authenticated_user(authorization: str | None) -> tuple[Any, str, str]:
+    """Verify Supabase Bearer JWT and return (service_role_client, user_id, email)."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing Authorization Bearer token. Please sign in.",
+        )
+    token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Empty Bearer token.",
+        )
+    admin_client = _get_supabase_client(admin=True)
+    if admin_client is None or not SUPABASE_SERVICE_ROLE_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="SUPABASE_SERVICE_ROLE_KEY is not configured on the backend.",
+        )
+    try:
+        user_resp = admin_client.auth.get_user(token)
+        auth_user = getattr(user_resp, "user", None)
+    except Exception as exc:
+        logger.warning("User JWT verification failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired Supabase session token.",
+        ) from exc
+    if auth_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired Supabase session token.",
+        )
+    return (
+        admin_client,
+        str(getattr(auth_user, "id", "") or "").strip(),
+        str(getattr(auth_user, "email", "") or "").strip().lower(),
+    )
+
+
+@app.get("/api/subscription/status", tags=["Billing"])
+async def get_subscription_status(
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict[str, Any]:
+    """Fetch live Paddle subscription status, next billing date, and auto-renew state."""
+    admin_client, user_id, _ = _verify_authenticated_user(authorization)
+    prof = _fetch_target_profile(admin_client, user_id)
+    sub_id = str(prof.get("paddle_subscription_id") or "").strip()
+    local_status = str(prof.get("subscription_status") or "inactive")
+
+    if not sub_id:
+        return {
+            "has_subscription": False,
+            "subscription_id": None,
+            "status": local_status,
+            "next_billed_at": None,
+            "auto_renew": False,
+        }
+
+    if not PADDLE_API_KEY:
+        return {
+            "has_subscription": True,
+            "subscription_id": sub_id,
+            "status": local_status,
+            "next_billed_at": None,
+            "auto_renew": local_status in {"active", "trialing"},
+        }
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                f"{_paddle_api_base()}/subscriptions/{sub_id}",
+                headers=_paddle_headers(),
+            )
+        if resp.status_code != 200:
+            logger.warning("Paddle GET subscription %s failed (HTTP %s): %s", sub_id, resp.status_code, resp.text[:220])
+            return {
+                "has_subscription": True,
+                "subscription_id": sub_id,
+                "status": local_status,
+                "next_billed_at": None,
+                "auto_renew": local_status in {"active", "trialing"},
+            }
+        sub = resp.json().get("data") or {}
+        sub_status = str(sub.get("status") or local_status)
+        scheduled_change = sub.get("scheduled_change") or {}
+        scheduled_action = str(scheduled_change.get("action") or "").lower()
+        current_period = sub.get("current_billing_period") or {}
+        next_billed_at = sub.get("next_billed_at") or current_period.get("ends_at")
+        auto_renew = sub_status in {"active", "trialing"} and scheduled_action != "cancel"
+
+        return {
+            "has_subscription": True,
+            "subscription_id": sub_id,
+            "status": sub_status,
+            "next_billed_at": next_billed_at,
+            "auto_renew": auto_renew,
+        }
+    except Exception as exc:
+        logger.warning("Paddle GET subscription exception for %s: %s", sub_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not fetch subscription details from Paddle.",
+        ) from exc
+
+
+@app.post("/api/subscription/toggle-auto-renew", tags=["Billing"])
+async def toggle_subscription_auto_renew(
+    payload: ToggleAutoRenewRequest,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict[str, Any]:
+    """Turn monthly Paddle auto-renewal OFF (cancel at period end) or ON (resume)."""
+    admin_client, user_id, _ = _verify_authenticated_user(authorization)
+    prof = _fetch_target_profile(admin_client, user_id)
+    sub_id = str(prof.get("paddle_subscription_id") or "").strip()
+
+    if not sub_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No active Paddle subscription is linked to your account.",
+        )
+    if not PADDLE_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Paddle API key is not configured on the backend.",
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            if not payload.auto_renew:
+                resp = await client.post(
+                    f"{_paddle_api_base()}/subscriptions/{sub_id}/cancel",
+                    headers=_paddle_headers(),
+                    json={"effective_from": "next_billing_period"},
+                )
+            else:
+                resp = await client.patch(
+                    f"{_paddle_api_base()}/subscriptions/{sub_id}",
+                    headers=_paddle_headers(),
+                    json={"scheduled_change": None},
+                )
+
+        if resp.status_code not in {200, 201}:
+            logger.warning(
+                "Paddle auto-renew toggle (%s) failed for %s (HTTP %s): %s",
+                payload.auto_renew,
+                sub_id,
+                resp.status_code,
+                resp.text[:260],
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Paddle could not update auto-renewal (HTTP {resp.status_code}).",
+            )
+
+        sub = resp.json().get("data") or {}
+        sub_status = str(sub.get("status") or prof.get("subscription_status") or "active")
+        scheduled_change = sub.get("scheduled_change") or {}
+        scheduled_action = str(scheduled_change.get("action") or "").lower()
+        current_period = sub.get("current_billing_period") or {}
+        next_billed_at = sub.get("next_billed_at") or current_period.get("ends_at")
+        auto_renew_now = sub_status in {"active", "trialing"} and scheduled_action != "cancel"
+
+        message = (
+            "Auto-renewal resumed. Your AlphaDesk Pro plan will renew monthly via Paddle."
+            if auto_renew_now
+            else "Auto-renewal turned off. You will keep full Pro access until the end of your current billing period."
+        )
+        return {
+            "status": sub_status,
+            "auto_renew": auto_renew_now,
+            "next_billed_at": next_billed_at,
+            "message": message,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Paddle auto-renew toggle exception for %s: %s", sub_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to communicate with Paddle Billing API.",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
