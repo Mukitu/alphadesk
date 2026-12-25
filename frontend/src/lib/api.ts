@@ -3,6 +3,7 @@ import type {
   AiBriefResponse,
   ChartPeriod,
   HealthResponse,
+  ModelRunRecord,
   PlatformSettingRecord,
   ProfileRecord,
   PromoCouponRecord,
@@ -168,6 +169,23 @@ export async function consumeQuotaRemote(userId: string): Promise<{
 }
 
 // --- Admin Endpoints (Pure Supabase Session JWT Auth) ---
+
+export interface AdminBootstrapPayload {
+  users: ProfileRecord[];
+  coupons: PromoCouponRecord[];
+  settings: PlatformSettingRecord[];
+  model_runs: ModelRunRecord[];
+  active_alerts_count: number;
+}
+
+export async function fetchAdminBootstrap(): Promise<AdminBootstrapPayload> {
+  const response = await fetch(`${API_BASE_URL}/api/admin/bootstrap`, {
+    method: 'GET',
+    headers: await buildAdminHeaders(),
+  });
+  if (!response.ok) throw await parseError(response, 'Failed to load admin console');
+  return (await response.json()) as AdminBootstrapPayload;
+}
 
 export async function adminListUsers(search?: string): Promise<ProfileRecord[]> {
   const qs = search?.trim() ? `?search=${encodeURIComponent(search.trim())}` : '';

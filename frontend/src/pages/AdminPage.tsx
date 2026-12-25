@@ -35,6 +35,7 @@ import {
   adminUpdateUserPro,
   adminUpdateUserRole,
   adminUpsertSetting,
+  fetchAdminBootstrap,
   triggerMlRetrain,
 } from '../lib/api';
 import { cn, formatRelativeTime } from '../lib/format';
@@ -113,35 +114,48 @@ export function AdminPage({ health }: AdminPageProps) {
     setErrorMsg(null);
 
     try {
-      if (supabase) {
-        const [runsRes, alertsRes] = await Promise.all([
-          supabase
-            .from('model_runs')
-            .select('*')
-            .order('trained_at', { ascending: false })
-            .limit(25),
-          supabase
-            .from('price_alerts')
-            .select('id', { count: 'exact', head: true })
-            .eq('is_triggered', false),
-        ]);
-        if (!runsRes.error) setModelRuns((runsRes.data ?? []) as ModelRunRecord[]);
-        if (!alertsRes.error && typeof alertsRes.count === 'number') {
-          setActiveAlertsCount(alertsRes.count);
+      // Single parallelized bootstrap request (eliminates 4 redundant round-trips)
+      const boot = await fetchAdminBootstrap();
+      setUsers(boot.users);
+      setCoupons(boot.coupons);
+      setSettings(boot.settings);
+      setModelRuns(boot.model_runs);
+      setActiveAlertsCount(boot.active_alerts_count);
+    } catch {
+      // Graceful fallback to individual endpoints if backend hasn't restarted yet
+      try {
+        if (supabase) {
+          const [runsRes, alertsRes] = await Promise.all([
+            supabase
+              .from('model_runs')
+              .select('*')
+              .order('trained_at', { ascending: false })
+              .limit(25),
+            supabase
+              .from('price_alerts')
+              .select('id', { count: 'exact', head: true })
+              .eq('is_triggered', false),
+          ]);
+          if (!runsRes.error) setModelRuns((runsRes.data ?? []) as ModelRunRecord[]);
+          if (!alertsRes.error && typeof alertsRes.count === 'number') {
+            setActiveAlertsCount(alertsRes.count);
+          }
         }
+
+        const [uRes, cRes, sRes] = await Promise.allSettled([
+          adminListUsers(),
+          adminListCoupons(),
+          adminListSettings(),
+        ]);
+
+        if (uRes.status === 'fulfilled') setUsers(uRes.value);
+        else setErrorMsg(uRes.reason instanceof Error ? uRes.reason.message : 'Unable to load users.');
+
+        if (cRes.status === 'fulfilled') setCoupons(cRes.value);
+        if (sRes.status === 'fulfilled') setSettings(sRes.value);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to load admin console.');
       }
-
-      const [uRes, cRes, sRes] = await Promise.allSettled([
-        adminListUsers(),
-        adminListCoupons(),
-        adminListSettings(),
-      ]);
-
-      if (uRes.status === 'fulfilled') setUsers(uRes.value);
-      else setErrorMsg(uRes.reason instanceof Error ? uRes.reason.message : 'Unable to load users.');
-
-      if (cRes.status === 'fulfilled') setCoupons(cRes.value);
-      if (sRes.status === 'fulfilled') setSettings(sRes.value);
     } finally {
       setLoading(false);
     }
@@ -616,10 +630,24 @@ export function AdminPage({ health }: AdminPageProps) {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredUsers.length === 0 ? (
+                  {loading && users.length === 0 ? (
+                    Array.from({ length: 4 }).map((_, idx) => (
+                      <tr key={idx} className="animate-pulse">
+                        <td className="py-4 pl-6 pr-3">
+                          <div className="h-3.5 w-32 rounded bg-slate-100" />
+                          <div className="mt-1.5 h-3 w-44 rounded bg-slate-100" />
+                        </td>
+                        <td className="px-3 py-4"><div className="h-6 w-20 rounded bg-slate-100" /></td>
+                        <td className="px-3 py-4"><div className="h-5 w-14 rounded-full bg-slate-100" /></td>
+                        <td className="px-3 py-4"><div className="h-3.5 w-24 rounded bg-slate-100" /></td>
+                        <td className="px-3 py-4"><div className="ml-auto h-3.5 w-12 rounded bg-slate-100" /></td>
+                        <td className="py-4 pl-3 pr-6"><div className="ml-auto h-7 w-32 rounded-lg bg-slate-100" /></td>
+                      </tr>
+                    ))
+                  ) : filteredUsers.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="px-6 py-10 text-center text-slate-400">
-                        No users found. Ensure <code className="font-mono">SUPABASE_SERVICE_ROLE_KEY</code> is set in <code className="font-mono">backend/.env</code>.
+                        No users found matching your search.
                       </td>
                     </tr>
                   ) : (

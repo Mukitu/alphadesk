@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -91,6 +92,9 @@ _STOCK_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _CACHE_TTL_SECONDS = 300  # 5 minutes
 _AI_BRIEF_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _AI_BRIEF_TTL_SECONDS = 900  # 15 minutes
+_ADMIN_JWT_CACHE: dict[str, tuple[float, tuple[str, str, str]]] = {}
+_ADMIN_JWT_TTL_SECONDS = 60  # 60 seconds
+_ADMIN_JWT_MAX_ENTRIES = 100
 _REGIME_CACHE: dict[str, Any] = {"fetched_at": 0.0, "frame": None}
 _REGIME_TTL_SECONDS = 1800  # 30 minutes
 
@@ -685,6 +689,18 @@ def _verify_admin_access(authorization: str | None) -> Any:
             detail="SUPABASE_SERVICE_ROLE_KEY must be configured on the backend for admin operations.",
         )
 
+    # Check bounded 60-second in-memory JWT verification cache
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now_mono = time.monotonic()
+    cached = _ADMIN_JWT_CACHE.get(token_hash)
+    if cached is not None:
+        cached_at, (_uid, cached_email, cached_role) = cached
+        if (now_mono - cached_at) < _ADMIN_JWT_TTL_SECONDS:
+            if cached_email == OWNER_SUPER_ADMIN_EMAIL or cached_role in {"admin", "super_admin"}:
+                return admin_client
+        else:
+            _ADMIN_JWT_CACHE.pop(token_hash, None)
+
     # Verify JWT directly with Supabase Auth
     try:
         user_resp = admin_client.auth.get_user(token)
@@ -706,6 +722,10 @@ def _verify_admin_access(authorization: str | None) -> Any:
     user_email = str(getattr(auth_user, "email", "") or "").strip().lower()
 
     if user_email == OWNER_SUPER_ADMIN_EMAIL:
+        if len(_ADMIN_JWT_CACHE) >= _ADMIN_JWT_MAX_ENTRIES:
+            oldest_key = min(_ADMIN_JWT_CACHE, key=lambda k: _ADMIN_JWT_CACHE[k][0])
+            _ADMIN_JWT_CACHE.pop(oldest_key, None)
+        _ADMIN_JWT_CACHE[token_hash] = (now_mono, (user_id, user_email, "super_admin"))
         return admin_client
 
     prof_resp = (
@@ -728,13 +748,81 @@ def _verify_admin_access(authorization: str | None) -> Any:
             detail="Suspended accounts cannot access admin operations.",
         )
 
-    if str(row.get("role") or "").lower() not in {"admin", "super_admin"}:
+    resolved_role = str(row.get("role") or "").lower()
+    if resolved_role not in {"admin", "super_admin"}:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin or Super Admin role required.",
         )
 
+    if len(_ADMIN_JWT_CACHE) >= _ADMIN_JWT_MAX_ENTRIES:
+        oldest_key = min(_ADMIN_JWT_CACHE, key=lambda k: _ADMIN_JWT_CACHE[k][0])
+        _ADMIN_JWT_CACHE.pop(oldest_key, None)
+    _ADMIN_JWT_CACHE[token_hash] = (now_mono, (user_id, user_email, resolved_role))
     return admin_client
+
+
+@app.get("/api/admin/bootstrap", tags=["Admin / ML"])
+async def admin_bootstrap(
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict[str, Any]:
+    """Return users, coupons, settings, model_runs, and active alerts in one parallelized call."""
+    admin_client = _verify_admin_access(authorization)
+
+    def _fetch_users() -> list[dict[str, Any]]:
+        r = (
+            admin_client.table("profiles")
+            .select(
+                "id,email,full_name,role,is_pro,pro_expires_at,is_suspended,"
+                "daily_analyses_count,daily_analyses_date,subscription_status,"
+                "paddle_customer_id,created_at,updated_at"
+            )
+            .order("created_at", desc=True)
+            .execute()
+        )
+        return list(r.data or [])
+
+    def _fetch_coupons() -> list[dict[str, Any]]:
+        r = admin_client.table("coupons").select("*").order("created_at", desc=True).execute()
+        return list(r.data or [])
+
+    def _fetch_settings() -> list[dict[str, Any]]:
+        r = admin_client.table("platform_settings").select("*").order("key").execute()
+        return list(r.data or [])
+
+    def _fetch_runs() -> list[dict[str, Any]]:
+        r = (
+            admin_client.table("model_runs")
+            .select("*")
+            .order("trained_at", desc=True)
+            .limit(25)
+            .execute()
+        )
+        return list(r.data or [])
+
+    def _fetch_active_alerts_count() -> int:
+        r = (
+            admin_client.table("price_alerts")
+            .select("id", count="exact", head=True)
+            .eq("is_triggered", False)
+            .execute()
+        )
+        return int(r.count or 0)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        f_users = pool.submit(_fetch_users)
+        f_coupons = pool.submit(_fetch_coupons)
+        f_settings = pool.submit(_fetch_settings)
+        f_runs = pool.submit(_fetch_runs)
+        f_alerts = pool.submit(_fetch_active_alerts_count)
+
+        return {
+            "users": f_users.result(),
+            "coupons": f_coupons.result(),
+            "settings": f_settings.result(),
+            "model_runs": f_runs.result(),
+            "active_alerts_count": f_alerts.result(),
+        }
 
 
 def _fetch_target_profile(admin_client: Any, user_id: str) -> dict[str, Any]:
