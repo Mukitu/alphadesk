@@ -55,6 +55,10 @@ ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
 PADDLE_WEBHOOK_SECRET = os.getenv("PADDLE_WEBHOOK_SECRET", "").strip()
 PADDLE_API_KEY = os.getenv("PADDLE_API_KEY", "").strip()
 PADDLE_PRICE_ID = os.getenv("PADDLE_PRICE_ID", "").strip()
+PADDLE_PRODUCT_ID = (
+    os.getenv("PADDLE_PRODUCT_ID", "pro_01man6cky65kzs11spv5dhpn72").strip()
+    or "pro_01man6cky65kzs11spv5dhpn72"
+)
 PADDLE_ENV = os.getenv("PADDLE_ENV", "production").strip().lower()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b"
@@ -846,6 +850,7 @@ async def get_public_settings() -> dict[str, Any]:
     defaults = {
         "free_daily_analysis_limit": "3",
         "pro_monthly_price": "19",
+        "paddle_price_id": PADDLE_PRICE_ID,
         "maintenance_mode": "false",
         "support_email": "contact@mukisoft.tech",
     }
@@ -1213,11 +1218,76 @@ async def _paddle_update_discount_status(
         return False, f"Paddle PATCH error: {exc}"
 
 
+def _get_active_paddle_price_id(admin_client: Any) -> str:
+    """Resolve current active Paddle price ID from platform_settings, else env var."""
+    try:
+        r = (
+            admin_client.table("platform_settings")
+            .select("value")
+            .eq("key", "paddle_price_id")
+            .limit(1)
+            .execute()
+        )
+        if r.data and str(r.data[0].get("value") or "").strip():
+            return str(r.data[0]["value"]).strip()
+    except Exception:
+        pass
+    return PADDLE_PRICE_ID
+
+
+async def _paddle_create_monthly_price(price_usd: float) -> tuple[bool, str | None, str]:
+    """Create a new monthly recurring USD price on the AlphaDesk Pro Paddle product."""
+    if not PADDLE_API_KEY:
+        return (
+            False,
+            None,
+            "PADDLE_API_KEY not configured — update Paddle price manually.",
+        )
+
+    cents = int(round(price_usd * 100))
+    if cents <= 0:
+        return False, None, "Price must be greater than $0."
+
+    label_price = f"{int(price_usd)}" if price_usd == int(price_usd) else f"{price_usd:.2f}"
+    body = {
+        "product_id": PADDLE_PRODUCT_ID,
+        "description": f"AlphaDesk Pro Monthly (${label_price})",
+        "unit_price": {
+            "amount": str(cents),
+            "currency_code": "USD",
+        },
+        "billing_cycle": {
+            "interval": "month",
+            "frequency": 1,
+        },
+        "tax_mode": "account_setting",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{_paddle_api_base()}/prices",
+                headers=_paddle_headers(),
+                json=body,
+            )
+        if resp.status_code in {200, 201}:
+            price_id = str((resp.json().get("data") or {}).get("id") or "").strip()
+            logger.info("Created Paddle monthly price %s ($%s/mo).", price_id, label_price)
+            return True, price_id, f"Synced new Paddle Checkout price: ${label_price}/mo ({price_id})."
+        detail = resp.text[:240]
+        logger.warning("Paddle POST /prices failed (HTTP %s): %s", resp.status_code, detail)
+        return False, None, f"Paddle HTTP {resp.status_code}: {detail}"
+    except Exception as exc:
+        logger.warning("Paddle POST /prices exception: %s", exc)
+        return False, None, f"Paddle price sync error: {exc}"
+
+
 async def _paddle_create_discount(
     code: str,
     discount_percent: int,
     max_uses: int | None = None,
     expires_at: str | None = None,
+    restrict_price_id: str | None = None,
 ) -> tuple[bool, str]:
     """Create a percentage discount in Paddle; frees archived duplicates automatically."""
     if not PADDLE_API_KEY:
@@ -1255,8 +1325,9 @@ async def _paddle_create_discount(
         paddle_payload["usage_limit"] = int(max_uses)
     if expires_at:
         paddle_payload["expires_at"] = expires_at
-    if PADDLE_PRICE_ID:
-        paddle_payload["restrict_to"] = [PADDLE_PRICE_ID]
+    effective_price_id = (restrict_price_id or PADDLE_PRICE_ID or "").strip()
+    if effective_price_id:
+        paddle_payload["restrict_to"] = [effective_price_id]
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
@@ -1292,11 +1363,13 @@ async def admin_create_coupon(
         "is_active": payload.is_active,
     }
     resp = admin_client.table("coupons").insert(body).execute()
+    active_price_id = _get_active_paddle_price_id(admin_client)
     paddle_synced, paddle_message = await _paddle_create_discount(
         code=clean_code,
         discount_percent=payload.discount_percent,
         max_uses=payload.max_uses,
         expires_at=payload.expires_at or None,
+        restrict_price_id=active_price_id,
     )
     return {
         "created": True,
@@ -1391,7 +1464,36 @@ async def admin_upsert_setting(
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     resp = admin_client.table("platform_settings").upsert(body, on_conflict="key").execute()
-    return {"saved": True, "setting": resp.data[0]}
+    saved_setting = resp.data[0]
+
+    paddle_synced = False
+    new_price_id: str | None = None
+    paddle_message: str | None = None
+
+    if clean_key == "pro_monthly_price" and PADDLE_API_KEY:
+        try:
+            price_usd = float(str(payload.value).strip().replace("$", ""))
+            paddle_synced, new_price_id, paddle_message = await _paddle_create_monthly_price(price_usd)
+            if paddle_synced and new_price_id:
+                admin_client.table("platform_settings").upsert(
+                    {
+                        "key": "paddle_price_id",
+                        "value": new_price_id,
+                        "description": f"Active Paddle Checkout price ID (synced from pro_monthly_price=${price_usd:g})",
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                    on_conflict="key",
+                ).execute()
+        except ValueError:
+            paddle_message = f"Invalid numeric pro_monthly_price value: {payload.value}"
+
+    return {
+        "saved": True,
+        "setting": saved_setting,
+        "paddle_synced": paddle_synced,
+        "paddle_price_id": new_price_id,
+        "paddle_message": paddle_message,
+    }
 
 
 @app.delete("/api/admin/settings/{key}", tags=["Admin / Settings"])

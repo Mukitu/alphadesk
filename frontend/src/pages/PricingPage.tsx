@@ -50,6 +50,7 @@ export function PricingPage() {
 
   const [paddle, setPaddle] = useState<Paddle | null>(null);
   const [proPrice, setProPrice] = useState<number>(19);
+  const [activePriceId, setActivePriceId] = useState<string>(PADDLE_PRICE_ID);
   const [showPendingModal, setShowPendingModal] = useState(false);
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [checkoutNotice, setCheckoutNotice] = useState<string | null>(null);
@@ -65,15 +66,34 @@ export function PricingPage() {
     '',
   );
 
-  // Load dynamic pricing from platform_settings
+  // Load dynamic pricing & active Paddle Price ID from platform_settings
   useEffect(() => {
     void getPublicSettings()
       .then((s) => {
         const parsed = parseFloat(s.pro_monthly_price ?? '19');
         if (Number.isFinite(parsed) && parsed > 0) setProPrice(parsed);
+        if (s.paddle_price_id && s.paddle_price_id.trim()) {
+          setActivePriceId(s.paddle_price_id.trim());
+        }
       })
       .catch(() => {
-        // retain default $19
+        // Fallback to direct Supabase read for live settings
+        if (supabase) {
+          void supabase
+            .from('platform_settings')
+            .select('key,value')
+            .in('key', ['pro_monthly_price', 'paddle_price_id'])
+            .then(({ data }) => {
+              for (const row of data ?? []) {
+                if (row.key === 'pro_monthly_price') {
+                  const parsed = parseFloat(String(row.value));
+                  if (Number.isFinite(parsed) && parsed > 0) setProPrice(parsed);
+                } else if (row.key === 'paddle_price_id' && String(row.value).trim()) {
+                  setActivePriceId(String(row.value).trim());
+                }
+              }
+            });
+        }
       });
   }, []);
 
@@ -185,7 +205,7 @@ export function PricingPage() {
         : undefined;
 
       instance.Checkout.open({
-        items: [{ priceId: PADDLE_PRICE_ID, quantity: 1 }],
+        items: [{ priceId: activePriceId || PADDLE_PRICE_ID, quantity: 1 }],
         customer: user.email ? { email: user.email } : undefined,
         ...(normalizedDiscountCode ? { discountCode: normalizedDiscountCode } : {}),
         customData: {
