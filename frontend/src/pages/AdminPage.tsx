@@ -293,9 +293,15 @@ export function AdminPage({ health }: AdminPageProps) {
         setCoupons((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
         flashNotice(`Updated coupon ${updated.code}.`);
       } else {
-        const created = await adminCreateCoupon({ ...payload, is_active: true }, adminKey);
-        setCoupons((prev) => [created, ...prev]);
-        flashNotice(`Created coupon ${created.code}.`);
+        const result = await adminCreateCoupon({ ...payload, is_active: true }, adminKey);
+        setCoupons((prev) => [result.coupon, ...prev]);
+        if (result.paddle_synced) {
+          flashNotice(`Created coupon ${result.coupon.code} and synced to Paddle Checkout.`);
+        } else if (result.paddle_warning) {
+          flashNotice(`Created coupon ${result.coupon.code}. Note: ${result.paddle_warning}`);
+        } else {
+          flashNotice(`Created coupon ${result.coupon.code}.`);
+        }
       }
       resetCouponForm();
     } catch (err) {
@@ -746,6 +752,14 @@ export function AdminPage({ health }: AdminPageProps) {
         {/* TAB 2: PROMO COUPONS CRUD */}
         {activeTab === 'coupons' && (
           <section className="space-y-4">
+            <div className="rounded-xl border border-indigo-100 bg-indigo-50/50 px-4 py-2.5 text-xs text-slate-600">
+              Coupons automatically sync to Paddle Checkout when{' '}
+              <code className="rounded bg-white px-1.5 py-0.5 font-mono text-[11px] text-indigo-700 ring-1 ring-indigo-100">
+                PADDLE_API_KEY
+              </code>{' '}
+              is set on Render; otherwise create the matching code in{' '}
+              <strong className="text-slate-800">Paddle → Catalog → Discounts</strong>.
+            </div>
             <form
               onSubmit={(e) => void handleSaveCoupon(e)}
               className="grid gap-3 rounded-2xl border border-slate-200/90 bg-white p-5 shadow-card sm:grid-cols-12"

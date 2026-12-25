@@ -180,13 +180,18 @@ export function PricingPage() {
         return;
       }
 
+      const normalizedDiscountCode = appliedCoupon
+        ? appliedCoupon.code.trim().toUpperCase()
+        : undefined;
+
       instance.Checkout.open({
         items: [{ priceId: PADDLE_PRICE_ID, quantity: 1 }],
         customer: user.email ? { email: user.email } : undefined,
+        ...(normalizedDiscountCode ? { discountCode: normalizedDiscountCode } : {}),
         customData: {
           user_id: user.id,
           email: user.email ?? '',
-          ...(appliedCoupon ? { coupon_code: appliedCoupon.code } : {}),
+          ...(normalizedDiscountCode ? { coupon_code: normalizedDiscountCode } : {}),
         },
         settings: {
           displayMode: 'overlay',

@@ -52,6 +52,9 @@ SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "").strip()
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
 PADDLE_WEBHOOK_SECRET = os.getenv("PADDLE_WEBHOOK_SECRET", "").strip()
+PADDLE_API_KEY = os.getenv("PADDLE_API_KEY", "").strip()
+PADDLE_PRICE_ID = os.getenv("PADDLE_PRICE_ID", "").strip()
+PADDLE_ENV = os.getenv("PADDLE_ENV", "production").strip().lower()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b"
 OWNER_SUPER_ADMIN_EMAIL = "mukituislamnishat@gmail.com"
@@ -916,21 +919,83 @@ async def admin_list_coupons(
     return {"count": len(resp.data or []), "data": resp.data or []}
 
 
+async def _sync_coupon_to_paddle(
+    code: str,
+    discount_percent: int,
+    max_uses: int | None = None,
+    expires_at: str | None = None,
+) -> tuple[bool, str | None]:
+    """Best-effort creation of matching discount code in Paddle Billing API."""
+    if not PADDLE_API_KEY:
+        return (
+            False,
+            "PADDLE_API_KEY is not set — create the matching code manually in Paddle → Catalog → Discounts.",
+        )
+
+    api_base = "https://sandbox-api.paddle.com" if PADDLE_ENV == "sandbox" else "https://api.paddle.com"
+    paddle_payload: dict[str, Any] = {
+        "amount": str(int(discount_percent)),
+        "description": f"AlphaDesk Promo {code} ({discount_percent}% off)",
+        "type": "percentage",
+        "code": code,
+        "enabled_for_checkout": True,
+        "recur": False,
+    }
+    if max_uses is not None and max_uses > 0:
+        paddle_payload["usage_limit"] = int(max_uses)
+    if expires_at:
+        paddle_payload["expires_at"] = expires_at
+    if PADDLE_PRICE_ID:
+        paddle_payload["restrict_to"] = [PADDLE_PRICE_ID]
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{api_base}/discounts",
+                headers={
+                    "Authorization": f"Bearer {PADDLE_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json=paddle_payload,
+            )
+        if resp.status_code in {200, 201}:
+            logger.info("Synced coupon %s (%d%%) to Paddle Discounts.", code, discount_percent)
+            return True, None
+        detail = resp.text[:240]
+        logger.warning("Paddle discount sync failed for %s (HTTP %s): %s", code, resp.status_code, detail)
+        return False, f"Paddle returned HTTP {resp.status_code}: {detail}"
+    except Exception as exc:
+        logger.warning("Paddle discount sync exception for %s: %s", code, exc)
+        return False, f"Paddle sync error: {exc}"
+
+
 @app.post("/api/admin/coupons", status_code=status.HTTP_201_CREATED, tags=["Admin / Coupons"])
 async def admin_create_coupon(
     payload: CouponCreateRequest,
     x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
 ) -> dict[str, Any]:
     admin_client = _require_admin_access(x_admin_key)
+    clean_code = payload.code.strip().upper()
     body = {
-        "code": payload.code.strip().upper(),
+        "code": clean_code,
         "discount_percent": payload.discount_percent,
         "max_uses": payload.max_uses,
         "expires_at": payload.expires_at or None,
         "is_active": payload.is_active,
     }
     resp = admin_client.table("coupons").insert(body).execute()
-    return {"created": True, "coupon": resp.data[0]}
+    paddle_synced, paddle_warning = await _sync_coupon_to_paddle(
+        code=clean_code,
+        discount_percent=payload.discount_percent,
+        max_uses=payload.max_uses,
+        expires_at=payload.expires_at or None,
+    )
+    return {
+        "created": True,
+        "coupon": resp.data[0],
+        "paddle_synced": paddle_synced,
+        "paddle_warning": paddle_warning,
+    }
 
 
 @app.patch("/api/admin/coupons/{coupon_id}", tags=["Admin / Coupons"])
