@@ -1659,10 +1659,24 @@ async def paddle_webhook(
 
     is_pro: bool | None = None
     sub_status: str | None = None
+    computed_expires_at: str | None = None
+
+    def _resolve_period_end() -> str:
+        for bp_key in ("current_billing_period", "billing_period"):
+            bp = data.get(bp_key) or {}
+            ends_at = str(bp.get("ends_at") or "").strip()
+            if ends_at:
+                try:
+                    parsed_dt = datetime.fromisoformat(ends_at.replace("Z", "+00:00"))
+                    return parsed_dt.astimezone(timezone.utc).isoformat()
+                except ValueError:
+                    pass
+        return (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
 
     if event_type in active_events:
         is_pro = True
         sub_status = "trialing" if raw_status == "trialing" else "active"
+        computed_expires_at = _resolve_period_end()
     elif event_type == "subscription.past_due" or raw_status == "past_due":
         is_pro = False
         sub_status = "past_due"
@@ -1673,18 +1687,25 @@ async def paddle_webhook(
         if raw_status in {"active", "trialing"}:
             is_pro = True
             sub_status = raw_status
+            computed_expires_at = _resolve_period_end()
         elif raw_status in {"canceled", "paused", "past_due"}:
             is_pro = False
             sub_status = raw_status
+    elif event_type in {"adjustment.created", "adjustment.updated"}:
+        adj_action = str(data.get("action") or "").lower().strip()
+        adj_status = str(data.get("status") or "").lower().strip()
+        if adj_action in {"refund", "chargeback"} and adj_status not in {"rejected", "reversed"}:
+            is_pro = False
+            sub_status = "past_due" if adj_action == "chargeback" else "canceled"
 
     updated = False
-    matched_identifier = user_id or email or customer_id
+    matched_identifier = user_id or email or customer_id or subscription_id
 
     if is_pro is not None and matched_identifier:
         admin_client = _get_supabase_client(admin=True)
         if admin_client is not None and SUPABASE_SERVICE_ROLE_KEY:
             try:
-                # Resolve existing profile (by user_id -> email -> paddle_customer_id)
+                # Resolve existing profile (by user_id -> email -> paddle_customer_id -> paddle_subscription_id)
                 profile_row: dict[str, Any] | None = None
                 if user_id:
                     r = admin_client.table("profiles").select("id,email,role").eq("id", user_id).execute()
@@ -1697,6 +1718,14 @@ async def paddle_webhook(
                         admin_client.table("profiles")
                         .select("id,email,role")
                         .eq("paddle_customer_id", customer_id)
+                        .execute()
+                    )
+                    profile_row = r.data[0] if r.data else None
+                if profile_row is None and subscription_id:
+                    r = (
+                        admin_client.table("profiles")
+                        .select("id,email,role")
+                        .eq("paddle_subscription_id", subscription_id)
                         .execute()
                     )
                     profile_row = r.data[0] if r.data else None
@@ -1722,8 +1751,8 @@ async def paddle_webhook(
                         update_payload["is_pro"] = is_pro
                         if sub_status:
                             update_payload["subscription_status"] = sub_status
-                        if is_pro:
-                            update_payload["pro_expires_at"] = None
+                        if is_pro and computed_expires_at:
+                            update_payload["pro_expires_at"] = computed_expires_at
 
                     admin_client.table("profiles").update(update_payload).eq(
                         "id", profile_row["id"]
@@ -1792,6 +1821,7 @@ async def paddle_webhook(
         "matched": matched_identifier,
         "is_pro": is_pro,
         "subscription_status": sub_status,
+        "pro_expires_at": computed_expires_at,
     }
 
 

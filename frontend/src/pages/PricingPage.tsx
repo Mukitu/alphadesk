@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Helmet } from 'react-helmet-async';
 import { Link, useNavigate } from 'react-router-dom';
 import { initializePaddle, type Paddle } from '@paddle/paddle-js';
@@ -65,6 +65,35 @@ export function PricingPage() {
     '',
   );
 
+  const redirectTimerRef = useRef<number | null>(null);
+
+  const handlePaddleEvent = useCallback(
+    (event: { name?: string }) => {
+      if (event.name === 'checkout.completed') {
+        setCheckoutNotice(
+          'Payment confirmed! Activating AlphaDesk Pro and redirecting to your dashboard...',
+        );
+        void refreshProfile();
+        if (redirectTimerRef.current !== null) {
+          window.clearTimeout(redirectTimerRef.current);
+        }
+        redirectTimerRef.current = window.setTimeout(() => {
+          void refreshProfile();
+          navigate('/dashboard?upgraded=true', { replace: true });
+        }, 1200);
+      }
+    },
+    [refreshProfile, navigate],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (redirectTimerRef.current !== null) {
+        window.clearTimeout(redirectTimerRef.current);
+      }
+    };
+  }, []);
+
   // Initialize Paddle Billing SDK when client token is configured
   useEffect(() => {
     if (!PADDLE_CLIENT_TOKEN) return;
@@ -72,16 +101,7 @@ export function PricingPage() {
     void initializePaddle({
       environment: PADDLE_ENV,
       token: PADDLE_CLIENT_TOKEN,
-      eventCallback: (event) => {
-        if (event.name === 'checkout.completed') {
-          setCheckoutNotice(
-            'Checkout completed! Your AlphaDesk Pro access is activating — refreshing profile...',
-          );
-          window.setTimeout(() => {
-            void refreshProfile();
-          }, 2000);
-        }
-      },
+      eventCallback: handlePaddleEvent,
     })
       .then((instance) => {
         if (mounted && instance) setPaddle(instance);
@@ -92,7 +112,7 @@ export function PricingPage() {
     return () => {
       mounted = false;
     };
-  }, [refreshProfile]);
+  }, [handlePaddleEvent]);
 
   const handleValidateCoupon = async (e: FormEvent) => {
     e.preventDefault();
@@ -159,6 +179,7 @@ export function PricingPage() {
           (await initializePaddle({
             environment: PADDLE_ENV,
             token: PADDLE_CLIENT_TOKEN,
+            eventCallback: handlePaddleEvent,
           })) ?? null;
         if (instance) setPaddle(instance);
       }
