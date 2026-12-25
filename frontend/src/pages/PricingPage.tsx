@@ -402,7 +402,11 @@ export function PricingPage() {
                 ) : (
                   <Sparkles className="h-4 w-4" />
                 )}
-                Upgrade to Pro — ${proPrice.toFixed(0)}/mo
+                Upgrade to Pro — $
+                {discountedPrice % 1 === 0
+                  ? discountedPrice.toFixed(0)
+                  : discountedPrice.toFixed(2)}
+                /mo
                 <ArrowRight className="h-4 w-4" />
               </button>
             )}

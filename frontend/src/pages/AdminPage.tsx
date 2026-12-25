@@ -292,13 +292,11 @@ export function AdminPage({ health }: AdminPageProps) {
       } else {
         const result = await adminCreateCoupon({ ...payload, is_active: true });
         setCoupons((prev) => [result.coupon, ...prev]);
-        if (result.paddle_synced) {
-          flashNotice(`Created coupon ${result.coupon.code} and synced to Paddle Checkout.`);
-        } else if (result.paddle_warning) {
-          flashNotice(`Created coupon ${result.coupon.code}. Note: ${result.paddle_warning}`);
-        } else {
-          flashNotice(`Created coupon ${result.coupon.code}.`);
-        }
+        flashNotice(
+          result.paddle_message
+            ? `Created coupon ${result.coupon.code} — ${result.paddle_message}`
+            : `Created coupon ${result.coupon.code}.`,
+        );
       }
       resetCouponForm();
     } catch (err) {

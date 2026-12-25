@@ -263,7 +263,7 @@ export async function adminCreateCoupon(payload: {
   max_uses?: number | null;
   expires_at?: string | null;
   is_active?: boolean;
-}): Promise<{ coupon: PromoCouponRecord; paddle_synced?: boolean; paddle_warning?: string | null }> {
+}): Promise<{ coupon: PromoCouponRecord; paddle_synced?: boolean; paddle_message?: string }> {
   const response = await fetch(`${API_BASE_URL}/api/admin/coupons`, {
     method: 'POST',
     headers: await buildAdminHeaders(true),
@@ -273,7 +273,7 @@ export async function adminCreateCoupon(payload: {
   return (await response.json()) as {
     coupon: PromoCouponRecord;
     paddle_synced?: boolean;
-    paddle_warning?: string | null;
+    paddle_message?: string;
   };
 }
 
