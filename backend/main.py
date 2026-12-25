@@ -1080,28 +1080,84 @@ def _paddle_headers() -> dict[str, str]:
     }
 
 
-async def _paddle_find_discount_by_code(code: str) -> str | None:
-    """Look up an existing Paddle discount ID by exact promo code."""
+async def _paddle_find_discount_by_code(code: str) -> dict[str, Any] | None:
+    """Look up an existing Paddle discount object by exact promo code (active or archived)."""
     if not PADDLE_API_KEY:
         return None
     clean = code.strip().upper()
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(
-                f"{_paddle_api_base()}/discounts",
-                headers=_paddle_headers(),
-                params={"code": clean},
-            )
-        if resp.status_code != 200:
-            logger.warning("Paddle discount lookup failed for %s (HTTP %s)", clean, resp.status_code)
-            return None
-        items = resp.json().get("data") or []
-        for item in items:
-            if str(item.get("code") or "").strip().upper() == clean:
-                return str(item.get("id"))
+            for query_params in (
+                {"code": clean},
+                {"code": clean, "status": "archived"},
+            ):
+                resp = await client.get(
+                    f"{_paddle_api_base()}/discounts",
+                    headers=_paddle_headers(),
+                    params=query_params,
+                )
+                if resp.status_code != 200:
+                    logger.warning(
+                        "Paddle discount lookup failed for %s (%s, HTTP %s)",
+                        clean,
+                        query_params,
+                        resp.status_code,
+                    )
+                    continue
+                items = resp.json().get("data") or []
+                for item in items:
+                    if str(item.get("code") or "").strip().upper() == clean:
+                        return item
     except Exception as exc:
         logger.warning("Paddle discount lookup exception for %s: %s", clean, exc)
     return None
+
+
+async def _paddle_archive_discount(
+    code: str,
+    discount_id: str | None = None,
+) -> tuple[bool, str]:
+    """Archive a Paddle discount AND rename its code so the original code is freed for reuse."""
+    if not PADDLE_API_KEY:
+        return False, "PADDLE_API_KEY not configured."
+
+    clean = code.strip().upper()
+    target_id = discount_id
+    existing_status: str | None = None
+    if not target_id:
+        existing = await _paddle_find_discount_by_code(clean)
+        if existing:
+            target_id = str(existing["id"])
+            existing_status = str(existing.get("status") or "").lower()
+    if not target_id:
+        return False, f"Discount {clean} not found in Paddle."
+    if existing_status == "archived":
+        return True, f"Discount {clean} is already archived in Paddle ({target_id})."
+
+    # Paddle discount codes allow alphanumeric characters only (no underscores)
+    # and archived entities are immutable — rename BEFORE/WITH archiving.
+    archived_code = f"{clean[:10]}ARC{int(time.time())}"
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.patch(
+                f"{_paddle_api_base()}/discounts/{target_id}",
+                headers=_paddle_headers(),
+                json={"status": "archived", "code": archived_code},
+            )
+        if resp.status_code in {200, 201}:
+            logger.info(
+                "Archived & freed Paddle discount %s (%s) -> %s",
+                clean,
+                target_id,
+                archived_code,
+            )
+            return True, f"Archived {clean} in Paddle as {archived_code} (code freed for reuse)."
+        detail = resp.text[:240]
+        logger.warning("Paddle archive PATCH failed for %s (HTTP %s): %s", clean, resp.status_code, detail)
+        return False, f"Paddle archive HTTP {resp.status_code}: {detail}"
+    except Exception as exc:
+        logger.warning("Paddle archive PATCH exception for %s: %s", clean, exc)
+        return False, f"Paddle archive error: {exc}"
 
 
 async def _paddle_update_discount_status(
@@ -1111,19 +1167,22 @@ async def _paddle_update_discount_status(
     max_uses: int | None = None,
     expires_at: str | None = None,
 ) -> tuple[bool, str]:
-    """Activate, update, or archive an existing Paddle discount matching `code`."""
+    """Activate/update or archive (freeing the code) an existing Paddle discount."""
     if not PADDLE_API_KEY:
         return False, "PADDLE_API_KEY not configured."
 
-    discount_id = await _paddle_find_discount_by_code(code)
-    if not discount_id:
+    clean = code.strip().upper()
+    existing = await _paddle_find_discount_by_code(clean)
+    if not existing:
         if is_active and discount_percent is not None:
-            return await _paddle_create_discount(code, discount_percent, max_uses, expires_at)
-        return False, f"Discount {code.upper()} not found in Paddle."
+            return await _paddle_create_discount(clean, discount_percent, max_uses, expires_at)
+        return False, f"Discount {clean} not found in Paddle."
 
-    patch_body: dict[str, Any] = {
-        "status": "active" if is_active else "archived",
-    }
+    discount_id = str(existing["id"])
+    if not is_active:
+        return await _paddle_archive_discount(clean, discount_id=discount_id)
+
+    patch_body: dict[str, Any] = {"status": "active"}
     if discount_percent is not None:
         patch_body["amount"] = str(int(discount_percent))
         patch_body["type"] = "percentage"
@@ -1140,13 +1199,13 @@ async def _paddle_update_discount_status(
                 json=patch_body,
             )
         if resp.status_code in {200, 201}:
-            logger.info("Updated Paddle discount %s (%s) -> status=%s", code, discount_id, patch_body["status"])
-            return True, f"Paddle discount {code.upper()} set to {patch_body['status']} ({discount_id})."
+            logger.info("Updated Paddle discount %s (%s) -> status=active", clean, discount_id)
+            return True, f"Updated active Paddle discount {clean} ({discount_id})."
         detail = resp.text[:240]
-        logger.warning("Paddle discount PATCH failed for %s (HTTP %s): %s", code, resp.status_code, detail)
+        logger.warning("Paddle discount PATCH failed for %s (HTTP %s): %s", clean, resp.status_code, detail)
         return False, f"Paddle PATCH HTTP {resp.status_code}: {detail}"
     except Exception as exc:
-        logger.warning("Paddle discount PATCH exception for %s: %s", code, exc)
+        logger.warning("Paddle discount PATCH exception for %s: %s", clean, exc)
         return False, f"Paddle PATCH error: {exc}"
 
 
@@ -1156,7 +1215,7 @@ async def _paddle_create_discount(
     max_uses: int | None = None,
     expires_at: str | None = None,
 ) -> tuple[bool, str]:
-    """Create (or update/activate if existing) a percentage discount in Paddle Billing API."""
+    """Create a percentage discount in Paddle; frees archived duplicates automatically."""
     if not PADDLE_API_KEY:
         return (
             False,
@@ -1164,15 +1223,20 @@ async def _paddle_create_discount(
         )
 
     clean = code.strip().upper()
-    existing_id = await _paddle_find_discount_by_code(clean)
-    if existing_id:
-        return await _paddle_update_discount_status(
-            code=clean,
-            is_active=True,
-            discount_percent=discount_percent,
-            max_uses=max_uses,
-            expires_at=expires_at,
-        )
+    existing = await _paddle_find_discount_by_code(clean)
+    if existing:
+        existing_status = str(existing.get("status") or "").lower()
+        if existing_status == "active":
+            # Active discount exists -> sync amount, usage_limit, expires_at cleanly
+            return await _paddle_update_discount_status(
+                code=clean,
+                is_active=True,
+                discount_percent=discount_percent,
+                max_uses=max_uses,
+                expires_at=expires_at,
+            )
+        # Already-archived entities are immutable in Paddle -> proceed directly to POST
+        # (Paddle allows creating a new active discount once none with that code is active)
 
     paddle_payload: dict[str, Any] = {
         "description": f"AlphaDesk Promo {clean}",
@@ -1282,7 +1346,7 @@ async def admin_delete_coupon(
     admin_client.table("coupons").delete().eq("id", coupon_id).execute()
 
     paddle_synced, paddle_message = (
-        await _paddle_update_discount_status(code_to_archive, is_active=False)
+        await _paddle_archive_discount(code_to_archive)
         if code_to_archive
         else (False, "Coupon deleted locally.")
     )
